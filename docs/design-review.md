@@ -112,7 +112,7 @@ changing anything else.
   - `Sequence.next_position` and `Sequence.is_replay` (B2).
   - `slot_mapping` may contain `-1`, meaning "do not write this token's K/V" (B2).
   - `KVCacheManager.release(seq, cold=False)` (I2) and `attach_prefix(seq)` (I1).
-  - `Scheduler` takes a `reclaim_idle` callback (B7).
+  - `Scheduler` takes a `reclaim_idle(shortage)` callback (B7).
 - **Changes to section 03 invariants.** 3 and 4 use *sealed* and *cached* (B1, B4), 5 uses
   `num_computed` (B5), and 7 is new (B4).
 

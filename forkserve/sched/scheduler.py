@@ -9,6 +9,8 @@ from forkserve.kvcache.manager import KVCacheManager
 from forkserve.sched.batch import Batch, ScheduledSeq
 from forkserve.sched.policies import ForkAffinityPolicy, Policy
 
+FOLLOW = -1  # another sequence is computing the same block in this step
+
 
 @dataclass(frozen=True)
 class SchedulerConfig:
@@ -49,7 +51,7 @@ class Scheduler:
         kv: KVCacheManager,
         config: SchedulerConfig = SchedulerConfig(),
         policy: Policy | None = None,
-        reclaim_idle: Callable[[], bool] = lambda: False,
+        reclaim_idle: Callable[[int], bool] = lambda shortage: False,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.kv, self.config = kv, config
@@ -80,6 +82,7 @@ class Scheduler:
 
     def remove(self, seq: Sequence) -> None:
         """Forget a sequence without changing its cache ownership."""
+        # Compare by identity: comparing two sequences field by field would be slow.
         self._running = [s for s in self._running if s is not seq]
         self._waiting = [s for s in self._waiting if s is not seq]
 
@@ -87,7 +90,7 @@ class Scheduler:
         """Release a running sequence and put it first for recomputation."""
         if not any(s is seq for s in self._running):
             raise ValueError("sequence is not running")
-        self._running.remove(seq)
+        self.remove(seq)
         self.kv.release(seq)
         seq.state = SeqState.PREEMPTED
         self._waiting.insert(0, seq)
@@ -115,39 +118,51 @@ class Scheduler:
         )
 
     def _make_room(
-        self, target: Sequence, count: int, protected: set[str], allow_preempt: bool
+        self, target: Sequence, count: int, chosen: set[str], allow_preempt: bool
     ) -> bool:
-        while not self.kv.reserve(target, count):
-            if self.reclaim_idle():
+        """Reserve blocks for target, asking for sacrifices from the cheapest to the dearest.
+
+        Cached blocks are evicted by reserve itself. After that: park idle sessions, take blocks
+        from waiting sequences, and only then (if allowed) preempt running ones. Sequences in
+        `chosen` are already part of this step, so their blocks are about to be written.
+        """
+        if self.kv.reserve(target, count):
+            return True
+        while self.reclaim_idle(self.kv.shortage(target, count)):
+            if self.kv.reserve(target, count):
+                return True
+        for holder in reversed(self._waiting.copy()):
+            if holder is target or not holder.block_table or holder.seq_id in chosen:
                 continue
-            holder = next(
-                (
-                    s
-                    for s in reversed(self._waiting)
-                    if s is not target and s.block_table and s.seq_id not in protected
-                ),
-                None,
-            )
-            if holder is not None:
-                self.kv.release(holder)
-                continue
-            victim = self._victim(protected) if allow_preempt else None
+            self.kv.release(holder)
+            if self.kv.reserve(target, count):
+                return True
+        while allow_preempt:
+            victim = self._victim(chosen)
             if victim is None:
                 return False
             self.preempt(victim)
             if victim is target:
                 return False
-        return True
+            if self.kv.reserve(target, count):
+                return True
+        return False
 
     def _chunk(self, seq: Sequence, budget: int) -> int:
+        """Tokens to run next. Prefill stops at block boundaries so others can reuse the blocks.
+
+        A prefill_chunk smaller than a block is rounded up to one block. Returns 0 when the rest
+        of this step's budget cannot finish a block: the next step has a fresh budget.
+        """
         remaining = len(seq.tokens) - seq.next_position
-        count = min(remaining, self.config.prefill_chunk, budget)
-        if count < remaining:
-            end = seq.num_computed + count
-            aligned = end - end % self.kv.block_size
-            if aligned > seq.num_computed:
-                count = aligned - seq.num_computed
-        return count
+        count = min(remaining, max(self.config.prefill_chunk, self.kv.block_size), budget)
+        if count == remaining:
+            return count
+        end = seq.num_computed + count
+        aligned = end - end % self.kv.block_size
+        if aligned > seq.num_computed:
+            return aligned - seq.num_computed
+        return 0 if budget < self.config.max_batch_tokens else count
 
     def _reserve_chunk(self, seq: Sequence, count: int) -> int:
         while count > 0:
@@ -158,19 +173,25 @@ class Scheduler:
                 count -= count % self.kv.block_size
         return 0
 
-    def _append(self, items: list[ScheduledSeq], seq: Sequence, count: int) -> None:
-        replay = seq.is_replay
-        if replay:
+    def _append(
+        self, items: list[ScheduledSeq], chosen: set[str], seq: Sequence, count: int
+    ) -> None:
+        if seq.is_replay:
             self._replays.add(seq.seq_id)
+        chosen.add(seq.seq_id)
         items.append(ScheduledSeq(seq, count, len(seq.tokens) - seq.next_position > 1))
 
-    def _prefill(self, seq: Sequence, budget: int, keys: set[Hashable]) -> int:
+    def _prefill(self, seq: Sequence, budget: int, keys: set[Hashable], chosen: set[str]) -> int:
+        """Reserve the next chunk. Returns its size, 0 if nothing fits, or FOLLOW to skip."""
         self.kv.attach_prefix(seq)
         key = self.kv.next_block_key(seq)
         if self.config.dedupe_inflight and key is not None and key in keys:
             self._followers += 1
-            return -1
-        count = self._reserve_chunk(seq, self._chunk(seq, budget))
+            return FOLLOW
+        count = self._chunk(seq, budget)
+        # Ask idle sessions for room before settling for less, or a long prompt would crawl.
+        if count and not self._make_room(seq, count, chosen, False):
+            count = self._reserve_chunk(seq, count // 2)
         if count and key is not None:
             keys.add(key)
         return count
@@ -180,63 +201,66 @@ class Scheduler:
         self._steps += 1
         self._replays.clear()
         items: list[ScheduledSeq] = []
+        chosen: set[str] = set()
         keys: set[Hashable] = set()
         budget = self.config.max_batch_tokens
         for seq in self._running.copy():
             if budget == 0 or len(items) == self.config.max_num_seqs:
                 break
-            if seq in self._running and len(seq.tokens) - seq.next_position == 1:
-                protected = {item.seq.seq_id for item in items}
-                if self._make_room(seq, 1, protected, True):
-                    self._append(items, seq, 1)
-                    budget -= 1
+            preempted = seq.state != SeqState.RUNNING  # by a sequence earlier in this loop
+            if preempted or len(seq.tokens) - seq.next_position != 1:
+                continue
+            if self._make_room(seq, 1, chosen, True):
+                self._append(items, chosen, seq, 1)
+                budget -= 1
         for seq in self._running.copy():
             if budget == 0 or len(items) == self.config.max_num_seqs:
                 break
-            if any(item.seq is seq for item in items):
+            if seq.seq_id in chosen:
                 continue
-            count = self._prefill(seq, budget, keys)
+            count = self._prefill(seq, budget, keys, chosen)
             if count > 0:
-                self._append(items, seq, count)
+                self._append(items, chosen, seq, count)
                 budget -= count
-        self._admit(items, keys, budget)
+        self._admit(items, keys, chosen, budget)
         if not items and self.has_work():
-            self._force_progress(items)
+            self._force_progress(items, chosen)
         return Batch(items, sum(item.num_tokens for item in items))
 
-    def _admit(self, items: list[ScheduledSeq], keys: set[Hashable], budget: int) -> None:
+    def _start(self, seq: Sequence) -> None:
+        self._waiting = [s for s in self._waiting if s is not seq]
+        self._running.append(seq)
+        seq.state = SeqState.RUNNING
+        self._admitted += 1
+
+    def _admit(
+        self, items: list[ScheduledSeq], keys: set[Hashable], chosen: set[str], budget: int
+    ) -> None:
+        if budget == 0 or not self._waiting or len(self._running) >= self.config.max_num_seqs:
+            return  # nobody can start, so do not spend time ordering the queue
         for seq in self.policy.order(self._waiting.copy(), self._running.copy(), self.kv):
             if budget == 0 or len(self._running) >= self.config.max_num_seqs:
                 break
-            count = self._prefill(seq, budget, keys)
-            if count < 0:
+            count = self._prefill(seq, budget, keys, chosen)
+            if count == FOLLOW:
                 continue
             if count == 0:
-                count = self._chunk(seq, budget)
-                if not self._make_room(seq, count, {i.seq.seq_id for i in items}, False):
-                    break
-            self._waiting.remove(seq)
-            self._running.append(seq)
-            seq.state = SeqState.RUNNING
-            self._admitted += 1
-            self._append(items, seq, count)
+                break  # nobody behind may overtake, or a large request could wait forever
+            self._start(seq)
+            self._append(items, chosen, seq, count)
             budget -= count
 
-    def _force_progress(self, items: list[ScheduledSeq]) -> None:
+    def _force_progress(self, items: list[ScheduledSeq], chosen: set[str]) -> None:
+        """Nothing fitted, so let the oldest sequence run one token at everyone else's expense."""
         seq = self._running[0] if self._running else self._waiting[0]
         self.kv.attach_prefix(seq)
-        count = min(self._chunk(seq, self.config.max_batch_tokens), 1)
-        if not self._make_room(seq, count, {seq.seq_id}, True):
+        if not self._make_room(seq, 1, {seq.seq_id}, True):
             self.kv.release(seq)
-            count = 1
-            if not self._make_room(seq, count, {seq.seq_id}, True):
+            if not self._make_room(seq, 1, {seq.seq_id}, True):
                 raise RuntimeError("sequence cannot fit even after reclaiming memory")
-        if seq in self._waiting:
-            self._waiting.remove(seq)
-            self._running.append(seq)
-            seq.state = SeqState.RUNNING
-            self._admitted += 1
-        self._append(items, seq, count)
+        if seq.state != SeqState.RUNNING:
+            self._start(seq)
+        self._append(items, chosen, seq, 1)
 
     def on_step_done(self, batch: Batch, finished: list[str]) -> None:
         """Commit completed writes; finished cache claims remain owned by the engine."""
@@ -249,6 +273,6 @@ class Scheduler:
         done = set(finished)
         for seq in self._running.copy():
             if seq.seq_id in done:
-                self._running.remove(seq)
+                self.remove(seq)
                 seq.state = SeqState.FINISHED
         self._replays.clear()

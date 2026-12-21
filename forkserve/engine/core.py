@@ -3,7 +3,6 @@
 import logging
 import secrets
 import time
-from collections import Counter
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 
@@ -25,7 +24,7 @@ from forkserve.engine.types import (
 from forkserve.kvcache.manager import KVCacheManager
 from forkserve.model.qwen import QwenModel
 from forkserve.model.runner import ModelRunner
-from forkserve.sample.sampler import Sampler, validate_params
+from forkserve.sample.sampler import Sampler, usable_rows, validate_params
 from forkserve.sched.batch import Batch, ScheduledSeq
 from forkserve.sched.scheduler import Scheduler, fits_alone
 
@@ -69,9 +68,12 @@ class Engine(Sessions):
         self._old_preemptions = self._old_followers = 0
         self._last_step: StepTrace | None = None
         self.sampler = Sampler()
-        self._build_cache()
+        self._reset_bookkeeping()
+        self.runner = ModelRunner(self.model, self.kv)
+        self.runner.debug = config.debug
 
-    def _build_cache(self) -> None:
+    def _reset_bookkeeping(self) -> None:
+        """Start with an empty block pool and empty queues. Allocates no tensors."""
         self.kv = KVCacheManager(
             self.config.num_blocks,
             self.config.block_size,
@@ -81,8 +83,6 @@ class Engine(Sessions):
         self.scheduler = Scheduler(
             self.kv, self.config.scheduler, reclaim_idle=self.reclaim_idle, clock=self.clock
         )
-        self.runner = ModelRunner(self.model, self.kv)
-        self.runner.debug = self.config.debug
 
     @staticmethod
     def _id(prefix: str) -> str:
@@ -115,25 +115,29 @@ class Engine(Sessions):
             raise InvalidRequestError("request cannot fit")
 
     def _params(self, params: SamplingParams) -> SamplingParams:
+        """A private, checked copy. Plain floats, because huge ints break tensor division."""
         validate_params(params)
         self._validate_tokens(params.stop_token_ids, True)
         return replace(
             params,
+            temperature=float(params.temperature),
+            top_p=float(params.top_p),
             seed=params.seed if params.seed is not None else secrets.randbits(62),
             stop_token_ids=params.stop_token_ids.copy(),
         )
 
     def _capacity(self) -> None:
+        """Refuse new work when almost no block could be freed for it."""
+        self._queue_capacity()
+        needed = self.config.watermark * self.config.num_blocks
         available = self.kv.num_free_blocks() + self.kv.num_evictable_blocks()
-        idle_claims = Counter(
-            block
-            for session in self._sessions.values()
-            if session.seq.seq_id not in self._turns
-            for block in session.seq.block_table
-        )
-        available += sum(self.kv.refcount(block) == count for block, count in idle_claims.items())
-        if available < self.config.watermark * self.config.num_blocks:
+        if available < needed:  # only then is it worth counting what idle sessions could give
+            claims = self.idle_claims()
+            available += sum(self.kv.refcount(block) == n for block, n in claims.items())
+        if available < needed:
             raise CapacityError("cache watermark reached")
+
+    def _queue_capacity(self) -> None:
         if len(self.scheduler.waiting) >= self.config.max_waiting:
             raise CapacityError("waiting queue full")
 
@@ -151,9 +155,8 @@ class Engine(Sessions):
         n: int = 1,
         ready: bool = False,
     ) -> None:
-        cached = min(seq.num_computed, prompt)
-        self._cached += cached
-        self._turns[seq.seq_id] = Turn(rid, index, prompt, cached, covered=cached, n=n, ready=ready)
+        # Cached tokens are counted when the turn first runs: it may lose blocks while it waits.
+        self._turns[seq.seq_id] = Turn(rid, index, prompt, cached=0, n=n, ready=ready)
         self._seqs[seq.seq_id] = seq
         self._prompt += prompt
         self.scheduler.add(seq)
@@ -213,54 +216,58 @@ class Engine(Sessions):
         self._forks += len(children)
         return [seq, *children]
 
-    def _sample(self, batch: Batch, logits: torch.Tensor) -> list[Event]:
+    def _sample(self, batch: Batch, logits: torch.Tensor, events: list[Event]) -> None:
+        """Choose the next token of every sequence that has now run all of its tokens.
+
+        Results go straight into `events`, so nothing already decided is lost if a later
+        sequence fails.
+        """
         items: list[ScheduledSeq] = []
-        rows: list[torch.Tensor] = []
-        events: list[Event] = []
-        for row, item in zip(logits, batch.items, strict=True):
-            seq = item.seq
-            turn = self._turns[seq.seq_id]
-            if seq.num_computed != len(seq.tokens):
-                continue
-            if turn.ready:
+        rows: list[int] = []
+        usable = usable_rows(logits)
+        for row, item in enumerate(batch.items):
+            seq, turn = item.seq, self._turns.get(item.seq.seq_id)
+            if turn is None or seq.num_computed != len(seq.tokens):
+                continue  # its request just failed, or its prompt is not finished
+            if not usable[row]:
+                self._fail_request(turn.request_id, "the model produced no usable scores", events)
+            elif turn.ready:
                 events.append(SessionReady(turn.request_id, seq.seq_id, len(seq.tokens)))
                 self._finish(seq)
-                continue
-            for branch in self._branches(seq, turn):
-                items.append(ScheduledSeq(branch, 1, False))
-                rows.append(row)
-        if not items:
-            return events
-        tokens = self.sampler.sample(torch.stack(rows), Batch(items, len(items)))
+            else:
+                branches = self._branches(seq, turn)
+                items.extend(ScheduledSeq(branch, 1, False) for branch in branches)
+                rows.extend([row] * len(branches))
+        tokens = self.sampler.sample_rows(logits, rows, Batch(items, len(items)))
         for item, token in zip(items, tokens, strict=True):
-            seq = item.seq
-            turn = self._turns[seq.seq_id]
-            seq.tokens.append(token)
-            turn.output += 1
-            self._output += 1
-            reason = (
-                "stop"
-                if token in self.stop_ids or token in seq.params.stop_token_ids
-                else "length"
-                if turn.output >= seq.params.max_tokens
-                else None
+            if item.seq.seq_id in self._turns:
+                self._append_token(item.seq, token, events)
+
+    def _append_token(self, seq: Sequence, token: int, events: list[Event]) -> None:
+        turn = self._turns[seq.seq_id]
+        seq.tokens.append(token)
+        turn.output += 1
+        self._output += 1
+        reason = None
+        if token in self.stop_ids or token in seq.params.stop_token_ids:
+            reason = "stop"
+        elif turn.output >= seq.params.max_tokens:
+            reason = "length"
+        events.append(
+            TokenEvent(
+                turn.request_id, turn.index, token, reason, turn.prompt, turn.output, turn.cached
             )
-            events.append(
-                TokenEvent(
-                    turn.request_id,
-                    turn.index,
-                    token,
-                    reason,
-                    turn.prompt,
-                    turn.output,
-                    turn.cached,
-                )
-            )
-            if reason is not None:
-                self._finish(seq)
-            elif seq.state == SeqState.WAITING:
-                self.scheduler.add(seq)
-        return events
+        )
+        if reason is not None:
+            self._finish(seq)
+        elif seq.state == SeqState.WAITING:  # a choice that was forked off just now
+            self.scheduler.add(seq)
+
+    def _fail_request(self, request_id: str, message: str, events: list[Event]) -> None:
+        """End one request with an error and leave all others alone."""
+        for sid in [sid for sid, turn in self._turns.items() if turn.request_id == request_id]:
+            self._finish(self._seqs[sid])
+        events.append(ErrorEvent(request_id, message))
 
     def _recover(self, error: Exception) -> list[Event]:
         """Drop every request in flight and start with an empty cache.
@@ -276,15 +283,15 @@ class Engine(Sessions):
         self._old_dedupes += kv.dedupes
         self._old_preemptions += sched.preemptions
         self._old_followers += sched.follower_skips
-        for seq in self._seqs.values():
-            self.kv.release(seq)
-            seq.state = SeqState.FINISHED
-        for session in self._sessions.values():
-            if session.seq.block_table:
-                self.kv.release(session.seq)
+        # Reset by hand instead of asking the old manager, which may be what failed. The K/V
+        # tensor is reused: a new one might not fit next to it, and every block is written
+        # before it is read.
+        for seq in [*self._seqs.values(), *(s.seq for s in self._sessions.values())]:
+            seq.block_table, seq.num_computed, seq.state = [], 0, SeqState.FINISHED
         self._turns.clear()
         self._seqs.clear()
-        self._build_cache()
+        self._reset_bookkeeping()
+        self.runner.kv = self.kv
         return [ErrorEvent(rid, "internal engine error") for rid in sorted(requests)]
 
     def step(self) -> list[Event]:
@@ -296,14 +303,14 @@ class Engine(Sessions):
                 self.check_invariants()
             return events
         try:
-            events.extend(self._run_batch())
+            self._run_batch(events)
         except Exception as error:
             events.extend(self._recover(error))
         if self.config.debug:
             self.check_invariants()
         return events
 
-    def _run_batch(self) -> list[Event]:
+    def _run_batch(self, events: list[Event]) -> None:
         """One pass through the model: choose the work, compute it, commit it, sample from it."""
         start = time.monotonic()
         before_kv, before_sched = self.kv.stats(), self.scheduler.stats()
@@ -314,7 +321,7 @@ class Engine(Sessions):
         self._record(
             batch, before_kv.cow_copies, before_kv.evictions, before_sched.preemptions, start
         )
-        return self._sample(batch, logits)
+        self._sample(batch, logits, events)
 
     def _account(self, batch: Batch) -> None:
         """Count attached and computed prompt tokens before advancing positions."""

@@ -13,6 +13,7 @@ from forkserve.engine.sequence import SamplingParams
 from forkserve.sched.batch import Batch
 
 _MASK = (1 << 64) - 1
+NUCLEUS_GUESS = 1024
 
 
 def _finite_number(value: object) -> bool:
@@ -61,52 +62,65 @@ def uniform(seed: int, position: int) -> float:
     return (mixed >> 11) * (1.0 / (1 << 53))
 
 
-def _probabilities(
-    logits: torch.Tensor, params: SamplingParams
-) -> tuple[torch.Tensor, torch.Tensor]:
-    values = logits.detach().to(device="cpu", dtype=torch.float64)
-    if values.ndim != 1 or values.numel() == 0:
-        raise ValueError("logits must be a nonempty one-dimensional tensor")
-    if torch.isnan(values).any().item() or torch.isposinf(values).any().item():
-        raise ValueError("logits must not contain NaN or positive infinity")
-    if not torch.isfinite(values).any().item():
-        raise ValueError("logits must contain a finite entry")
-    order = torch.argsort(values, descending=True, stable=True)
-    values = values[order]
-    if params.top_k:
-        values = values[: params.top_k]
-        order = order[: params.top_k]
-    values = (values - values[0]) / params.temperature
+def _nucleus(values: torch.Tensor, top_p: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Smallest set of best tokens whose probability reaches top_p, best first.
+
+    Sorting a 150,000-token vocabulary is slow and the set is usually tiny, so look at the best
+    few first and sort everything only if they are not enough.
+    """
     probabilities = torch.softmax(values, dim=0)
+    for size in (min(NUCLEUS_GUESS, values.numel()), values.numel()):
+        best, order = torch.topk(probabilities, size)
+        before = torch.cumsum(best, dim=0) - best
+        keep = before < top_p
+        if not bool(keep[-1].item()) or size == values.numel():
+            return order[keep], best[keep]
+    raise RuntimeError("unreachable")
+
+
+def _distribution(
+    logits: torch.Tensor, params: SamplingParams
+) -> tuple[torch.Tensor | None, torch.Tensor]:
+    """Candidate token ids (None means all, in id order) and their cumulative probabilities."""
+    values = logits.detach().to(device="cpu", dtype=torch.float64)
+    # The best score becomes 0 before dividing, so a tiny temperature cannot overflow.
+    values = (values - values.max()) / params.temperature
+    order: torch.Tensor | None = None
+    if 0 < params.top_k < values.numel():
+        values, order = torch.topk(values, params.top_k)
     if params.top_p < 1:
-        cumulative = torch.cumsum(probabilities, dim=0)
-        keep = (cumulative - probabilities) < params.top_p
-        probabilities = probabilities[keep]
-        order = order[keep]
-    return order, probabilities
+        kept, probabilities = _nucleus(values, params.top_p)
+        order = kept if order is None else order[kept]
+    else:
+        probabilities = torch.softmax(values, dim=0)
+    return order, torch.cumsum(probabilities, dim=0)
+
+
+def _draw(order: torch.Tensor | None, cumulative: torch.Tensor, chance: float) -> int:
+    """Pick the first candidate whose cumulative probability passes chance (0 to 1)."""
+    total = cumulative[-1]
+    index = int(torch.searchsorted(cumulative, chance * float(total.item()), right=True).item())
+    if index >= cumulative.numel():  # rounding pushed it past the end: use the last real one
+        index = int(torch.searchsorted(cumulative, total).item())
+    return index if order is None else int(order[index].item())
+
+
+def usable_rows(logits: torch.Tensor) -> list[bool]:
+    """For each row: no NaN, no positive infinity, and at least one finite score."""
+    broken = (torch.isnan(logits) | torch.isposinf(logits)).any(dim=1)
+    return (~broken & torch.isfinite(logits).any(dim=1)).tolist()
 
 
 def sample_token(logits: torch.Tensor, params: SamplingParams, position: int) -> int:
     """Choose one token; a fixed seed and position always give the same result."""
     validate_params(params)
+    if logits.ndim != 1 or logits.numel() == 0 or not usable_rows(logits[None])[0]:
+        raise ValueError("logits must be one row with a finite entry and no NaN or +infinity")
     if params.temperature == 0:
-        values = logits.detach().to(device="cpu", dtype=torch.float64)
-        if values.ndim != 1 or values.numel() == 0:
-            raise ValueError("logits must be a nonempty one-dimensional tensor")
-        if torch.isnan(values).any().item() or torch.isposinf(values).any().item():
-            raise ValueError("logits must not contain NaN or positive infinity")
-        if not torch.isfinite(values).any().item():
-            raise ValueError("logits must contain a finite entry")
-        return int(torch.argmax(values).item())
+        return int(torch.argmax(logits).item())
     if params.seed is None:
         raise ValueError("seed must be set for non-greedy sampling")
-    order, probabilities = _probabilities(logits, params)
-    cumulative = torch.cumsum(probabilities, dim=0)
-    threshold = uniform(params.seed, position) * float(cumulative[-1].item())
-    index = int(torch.searchsorted(cumulative, threshold, right=True).item())
-    if index >= probabilities.numel():
-        index = int(torch.nonzero(probabilities > 0, as_tuple=False)[-1].item())
-    return int(order[index].item())
+    return _draw(*_distribution(logits, params), uniform(params.seed, position))
 
 
 class Sampler:
@@ -116,7 +130,30 @@ class Sampler:
         """Return one token per item; rows must match the batch exactly."""
         if logits.ndim != 2 or logits.shape[0] != len(batch.items):
             raise ValueError("logit rows must match batch items")
-        return [
-            sample_token(row, item.seq.params, len(item.seq.tokens))
-            for row, item in zip(logits, batch.items, strict=True)
-        ]
+        if not all(usable_rows(logits)):
+            raise ValueError("logits must have a finite entry and no NaN or +infinity")
+        return self.sample_rows(logits, list(range(len(batch.items))), batch)
+
+    def sample_rows(self, logits: torch.Tensor, rows: list[int], batch: Batch) -> list[int]:
+        """Like sample, but item i reads row rows[i], so forked choices can share one row.
+
+        The caller has checked the rows with usable_rows. Work is shared where it can be: one
+        argmax serves all greedy items, and equal settings on one row build one distribution.
+        """
+        best: list[int] | None = None
+        distributions: dict[object, tuple[torch.Tensor | None, torch.Tensor]] = {}
+        tokens = []
+        for row, item in zip(rows, batch.items, strict=True):
+            params = item.seq.params
+            if params.temperature == 0:
+                best = best if best is not None else torch.argmax(logits, dim=1).tolist()
+                tokens.append(best[row])
+                continue
+            if params.seed is None:
+                raise ValueError("seed must be set for non-greedy sampling")
+            key = (row, params.temperature, params.top_k, params.top_p)
+            if key not in distributions:
+                distributions[key] = _distribution(logits[row], params)
+            chance = uniform(params.seed, len(item.seq.tokens))
+            tokens.append(_draw(*distributions[key], chance))
+        return tokens

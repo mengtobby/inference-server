@@ -155,6 +155,20 @@ class KVCacheManager:
             return None
         return parent, tuple(seq.tokens[seq.num_computed : end])
 
+    def _blocks_needed(self, seq: Sequence, num_new_tokens: int) -> tuple[int, bool]:
+        """New blocks required, and whether one of them is a copy of a protected tail."""
+        if seq.is_replay or num_new_tokens == 0:
+            return 0, False
+        partial = seq.num_computed % self.block_size != 0
+        cow = partial and not self.is_writable(seq.block_table[-1])
+        target = (seq.num_computed + num_new_tokens + self.block_size - 1) // self.block_size
+        return target - len(seq.block_table) + int(cow), cow
+
+    def shortage(self, seq: Sequence, num_new_tokens: int) -> int:
+        """How many more blocks someone must give up before reserve can succeed (0 if none)."""
+        need, _ = self._blocks_needed(seq, num_new_tokens)
+        return max(0, need - self.num_free_blocks() - self.num_evictable_blocks())
+
     def reserve(self, seq: Sequence, num_new_tokens: int) -> bool:
         """Reserve every required block atomically, copying a protected tail."""
         if num_new_tokens < 0 or (
@@ -163,12 +177,11 @@ class KVCacheManager:
             raise ValueError("invalid token count")
         if seq.is_replay or num_new_tokens == 0:
             return True
-        offset = seq.num_computed % self.block_size
-        cow = bool(offset and not self.is_writable(seq.block_table[-1]))
-        target = (seq.num_computed + num_new_tokens + self.block_size - 1) // self.block_size
-        need = target - len(seq.block_table) + int(cow)
+        need, cow = self._blocks_needed(seq, num_new_tokens)
         if need > self.num_free_blocks() + self.num_evictable_blocks():
             return False
+        offset = seq.num_computed % self.block_size
+        target = len(seq.block_table) + need - int(cow)
         while self.num_free_blocks() < need:
             block = self.tree.evict()
             self.allocator.release(block)
@@ -295,6 +308,18 @@ class KVCacheManager:
         seq.block_table = []
         seq.num_computed = 0
         self._register(seq)
+
+    def mark_cold(self, tokens: list[int]) -> None:
+        """Evict this path's private end first; used when a sequence without blocks is deleted.
+
+        Walks back from the deepest cached block and stops at the first one that is in use or that
+        another path continues from, so a shared prompt is never marked.
+        """
+        for node in reversed(self._walk(tokens, self.tree.root, 0)):
+            warm_child = any(c.last_access != -math.inf for c in node.children.values())
+            if not self.tree.is_cached(node.block) or warm_child:
+                return
+            self.tree.touch(node, -math.inf)
 
     def num_reclaimable_by_release(self, seq: Sequence) -> int:
         """Count blocks whose final claim belongs to this sequence."""

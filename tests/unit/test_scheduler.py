@@ -156,7 +156,8 @@ def test_idle_is_reclaimed_before_preemption() -> None:
     idle.num_computed = 2
     calls = []
 
-    def reclaim() -> bool:
+    def reclaim(shortage: int) -> bool:
+        assert shortage == 1
         calls.append(True)
         if idle.block_table:
             kv.release(idle)
