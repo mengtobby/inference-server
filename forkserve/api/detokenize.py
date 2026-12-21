@@ -25,19 +25,18 @@ class IncrementalDetokenizer:
         self._tokens.append(token)
         text = self._tokenizer.decode(self._tokens)
         remainder = text[self._emitted :]
-        matches = [remainder.rstrip("\ufffd").find(stop) for stop in self._stops]
+        stable = remainder.rstrip("\ufffd")
+        matches = [stable.find(stop) for stop in self._stops]
         matches = [position for position in matches if position >= 0]
         if matches:
             self.stopped = True
             return remainder[: min(matches)]
         hold = 0
         for stop in self._stops:
-            for size in range(1, min(len(stop) - 1, len(remainder)) + 1):
-                if remainder.endswith(stop[:size]):
+            for size in range(1, min(len(stop) - 1, len(stable)) + 1):
+                if stable.endswith(stop[:size]):
                     hold = max(hold, size)
-        safe = len(remainder) - hold
-        while safe > 0 and remainder[safe - 1] == "\ufffd":
-            safe -= 1
+        safe = len(stable) - hold
         result = remainder[:safe]
         self._emitted += safe
         self._trim(text)
