@@ -1,3 +1,4 @@
+import pytest
 from tokenizers import Tokenizer as RawTokenizer
 from tokenizers.decoders import ByteLevel
 from tokenizers.models import BPE
@@ -60,3 +61,14 @@ def test_replacement_character_stop_waits_for_byte_completion():
     assert decoder.push(ids[0]) == ""
     assert decoder.finish() == ""
     assert decoder.stopped
+
+
+@pytest.mark.parametrize("stop", ["\u7d42\u308f\u308a", "ok\U0001f600"])
+def test_stop_prefix_before_split_utf8_character(stop):
+    tokenizer = byte_tokenizer()
+    decoder = IncrementalDetokenizer(tokenizer, [stop])
+    tokens = tokenizer.encode("before " + stop + " after")
+    output = [decoder.push(token) for token in tokens]
+    assert "".join(output) + decoder.finish() == "before "
+    assert decoder.stopped
+    assert decoder.push(tokens[0]) == ""
