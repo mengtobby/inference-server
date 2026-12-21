@@ -1,0 +1,117 @@
+"""Exact-token prefix tree with an LRU heap of reclaimable leaves."""
+
+import heapq
+from dataclasses import dataclass, field
+
+
+@dataclass(eq=False)
+class PrefixNode:
+    """A sealed block and its exact edge from its parent."""
+
+    block: int
+    tokens: tuple[int, ...]
+    parent: "PrefixNode | None"
+    last_access: float
+    children: dict[tuple[int, ...], "PrefixNode"] = field(default_factory=dict)
+    version: int = 0
+
+
+class PrefixTree:
+    """Index sealed blocks in both directions and queue only unclaimed leaves."""
+
+    def __init__(self) -> None:
+        self.root = PrefixNode(-1, (), None, 0.0)
+        self._blocks: dict[int, PrefixNode] = {}
+        self._heap: list[tuple[float, int, int, PrefixNode]] = []
+        self._serial = 0
+        self._cached: set[int] = set()
+
+    def touch(self, node: PrefixNode, when: float) -> None:
+        """Refresh recency and invalidate older heap entries."""
+        node.last_access = when
+        self.update(node)
+
+    def update(self, node: PrefixNode) -> None:
+        """Refresh leaf eligibility after a claim or child change."""
+        node.version += 1
+        if node.block in self._cached and not node.children:
+            self._serial += 1
+            heapq.heappush(self._heap, (node.last_access, self._serial, node.version, node))
+        if len(self._heap) > 4 * len(self._blocks) + 32:
+            self.rebuild()
+
+    def rebuild(self) -> None:
+        """Bound stale heap entries without changing LRU order."""
+        self._heap.clear()
+        for node in self._blocks.values():
+            if node.block in self._cached and not node.children:
+                self._serial += 1
+                self._heap.append((node.last_access, self._serial, node.version, node))
+        heapq.heapify(self._heap)
+
+    def insert(
+        self, parent: PrefixNode, tokens: tuple[int, ...], block: int, when: float
+    ) -> PrefixNode:
+        """Seal a new edge; callers handle an existing edge as a deduplication."""
+        if tokens in parent.children or block in self._blocks:
+            raise ValueError("duplicate edge or block")
+        node = PrefixNode(block, tokens, parent, when)
+        parent.children[tokens] = node
+        self._blocks[block] = node
+        self.update(parent)
+        return node
+
+    def set_cached(self, node: PrefixNode, cached: bool) -> None:
+        """Track whether a sealed block has no claims."""
+        if cached:
+            self._cached.add(node.block)
+        else:
+            self._cached.discard(node.block)
+        self.update(node)
+
+    def evict(self) -> int:
+        """Remove the oldest eligible leaf and expose its parent when appropriate."""
+        while self._heap:
+            _, _, version, node = heapq.heappop(self._heap)
+            if (
+                self._blocks.get(node.block) is node
+                and node.block in self._cached
+                and not node.children
+                and node.version == version
+            ):
+                parent = node.parent
+                if parent is None:
+                    raise RuntimeError("cannot evict root")
+                del parent.children[node.tokens]
+                del self._blocks[node.block]
+                self._cached.remove(node.block)
+                self.update(parent)
+                return node.block
+        raise RuntimeError("no evictable leaf")
+
+    def node_for_block(self, block: int) -> PrefixNode | None:
+        """Find a sealed block in constant time."""
+        return self._blocks.get(block)
+
+    def num_cached(self) -> int:
+        """Count cached nodes at all depths."""
+        return len(self._cached)
+
+    def is_cached(self, block: int) -> bool:
+        """Check whether a block is cached."""
+        return block in self._cached
+
+    def nodes(self) -> tuple[PrefixNode, ...]:
+        """Snapshot nodes for invariant checks."""
+        return tuple(self._blocks.values())
+
+    def queued_leaves(self) -> set[int]:
+        """Return the valid heap entries for invariant checks."""
+        return {
+            node.block
+            for _, _, version, node in self._heap
+            if self._blocks.get(node.block) is node
+            and node.version == version
+            and node.block in self._cached
+            and not node.children
+        }
