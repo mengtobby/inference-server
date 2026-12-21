@@ -1,0 +1,1 @@
+{"workload":"agent","vocab_size":151936,"prefix_length":512,"agents":4,"steps":3,"tool_tokens":32,"tool_wait":0,"output_tokens":8,"seed":7,"repeats":3,"dtype":"float32"}
