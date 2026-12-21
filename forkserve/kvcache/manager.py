@@ -70,9 +70,9 @@ class KVCacheManager:
         if node is not None:
             self.tree.set_cached(node, False)
 
-    def _drop(self, block: int, cold: bool = False) -> None:
+    def _drop(self, block: int) -> None:
         node = self.tree.node_for_block(block)
-        if node is not None and not cold:
+        if node is not None:
             self.tree.touch(node, self.clock())
         if self.allocator.decref(block):
             return
@@ -81,8 +81,6 @@ class KVCacheManager:
         if node is None:
             self.allocator.release(block)
         else:
-            if cold:
-                node.last_access = -math.inf
             self.tree.set_cached(node, True)
 
     def _register(self, seq: Sequence) -> None:
@@ -301,21 +299,24 @@ class KVCacheManager:
         seq.block_table = seq.block_table[:count]
         self._register(seq)
 
-    def release(self, seq: Sequence, cold: bool = False) -> None:
-        """Release every claim; cold newly cached blocks are evicted first."""
+    def release(self, seq: Sequence) -> None:
+        """Drop every claim. Full blocks stay cached for reuse until something evicts them."""
         for block in seq.block_table:
-            self._drop(block, cold)
+            self._drop(block)
         seq.block_table = []
         seq.num_computed = 0
         self._register(seq)
 
-    def mark_cold(self, tokens: list[int]) -> None:
-        """Evict this path's private end first; used when a sequence without blocks is deleted.
+    def mark_cold(self, tokens: list[int], keep: int = 0) -> None:
+        """Make the unused end of this path the first to be evicted. Call after release.
 
-        Walks back from the deepest cached block and stops at the first one that is in use or that
-        another path continues from, so a shared prompt is never marked.
+        Walks back from the deepest cached block. It stops at a block that is in use, that another
+        path continues from, or that holds any of the first `keep` tokens. A later match makes a
+        cold block normal again.
         """
-        for node in reversed(self._walk(tokens, self.tree.root, 0)):
+        nodes = self._walk(tokens, self.tree.root, 0)
+        first = (keep + self.block_size - 1) // self.block_size
+        for node in reversed(nodes[first:]):
             warm_child = any(c.last_access != -math.inf for c in node.children.values())
             if not self.tree.is_cached(node.block) or warm_child:
                 return

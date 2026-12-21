@@ -10,6 +10,7 @@ from forkserve.sched.batch import Batch, ScheduledSeq
 from forkserve.sched.policies import ForkAffinityPolicy, Policy
 
 FOLLOW = -1  # another sequence is computing the same block in this step
+MAX_WITHHELD = 4  # how often a prefill waits for enough budget to finish a block
 
 
 @dataclass(frozen=True)
@@ -60,6 +61,8 @@ class Scheduler:
         self._running: list[Sequence] = []
         self._waiting: list[Sequence] = []
         self._replays: set[str] = set()
+        self._idle_exhausted = False  # nothing left to park, as far as this step knows
+        self._withheld = 0
         self._preemptions = self._followers = self._admitted = self._steps = 0
 
     @property
@@ -92,6 +95,7 @@ class Scheduler:
             raise ValueError("sequence is not running")
         self.remove(seq)
         self.kv.release(seq)
+        self._idle_exhausted = False
         seq.state = SeqState.PREEMPTED
         self._waiting.insert(0, seq)
         self._preemptions += 1
@@ -128,13 +132,15 @@ class Scheduler:
         """
         if self.kv.reserve(target, count):
             return True
-        while self.reclaim_idle(self.kv.shortage(target, count)):
+        while not self._idle_exhausted:
+            self._idle_exhausted = not self.reclaim_idle(self.kv.shortage(target, count))
             if self.kv.reserve(target, count):
                 return True
         for holder in reversed(self._waiting.copy()):
             if holder is target or not holder.block_table or holder.seq_id in chosen:
                 continue
             self.kv.release(holder)
+            self._idle_exhausted = False  # blocks it shared with idle sessions may be free now
             if self.kv.reserve(target, count):
                 return True
         while allow_preempt:
@@ -152,7 +158,8 @@ class Scheduler:
         """Tokens to run next. Prefill stops at block boundaries so others can reuse the blocks.
 
         A prefill_chunk smaller than a block is rounded up to one block. Returns 0 when the rest
-        of this step's budget cannot finish a block: the next step has a fresh budget.
+        of this step's budget cannot finish a block, since the next step may have more left. After
+        a few such steps it takes the partial block, so a steady crowd of decodes cannot starve it.
         """
         remaining = len(seq.tokens) - seq.next_position
         count = min(remaining, max(self.config.prefill_chunk, self.kv.block_size), budget)
@@ -162,7 +169,11 @@ class Scheduler:
         aligned = end - end % self.kv.block_size
         if aligned > seq.num_computed:
             return aligned - seq.num_computed
-        return 0 if budget < self.config.max_batch_tokens else count
+        if budget < self.config.max_batch_tokens and self._withheld < MAX_WITHHELD:
+            self._withheld += 1
+            return 0
+        self._withheld = 0
+        return count
 
     def _reserve_chunk(self, seq: Sequence, count: int) -> int:
         while count > 0:
@@ -200,6 +211,7 @@ class Scheduler:
         """Build one batch; pending writes are protected from all preemption."""
         self._steps += 1
         self._replays.clear()
+        self._idle_exhausted = False
         items: list[ScheduledSeq] = []
         chosen: set[str] = set()
         keys: set[Hashable] = set()

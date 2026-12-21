@@ -100,7 +100,9 @@ def test_release_and_fork_refresh_recency_and_cold_first() -> None:
     manager.release(child)
     c = make_computed(manager, "c", [3])
     c_block = c.block_table[0]
-    manager.release(c, cold=True)
+    tokens = c.tokens.copy()
+    manager.release(c)
+    manager.mark_cold(tokens)
     assert manager.tree.evict() == c_block
     assert manager.tree.evict() == b_block
     assert manager.tree.evict() == a_block
@@ -129,4 +131,14 @@ def test_fork_ids_survive_release() -> None:
     second = manager.fork(parent, 1, 1, "g")[0]
     assert (first.seq_id, second.seq_id) == ("p.1", "p.2")
     manager.release(first)
+    manager.check_invariants()
+
+
+def test_mark_cold_keeps_the_part_shared_with_family() -> None:
+    manager = KVCacheManager(8, 2)
+    seq = make_computed(manager, "a", [1, 2, 3, 4, 5, 6])
+    manager.release(seq)
+    manager.mark_cold([1, 2, 3, 4, 5, 6], keep=3)
+    cold = {node.tokens for node in manager.tree.nodes() if node.last_access == float("-inf")}
+    assert cold == {(5, 6)}, "block (3, 4) holds token 3, which the family still uses"
     manager.check_invariants()

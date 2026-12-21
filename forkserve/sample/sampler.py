@@ -138,10 +138,11 @@ class Sampler:
         """Like sample, but item i reads row rows[i], so forked choices can share one row.
 
         The caller has checked the rows with usable_rows. Work is shared where it can be: one
-        argmax serves all greedy items, and equal settings on one row build one distribution.
+        argmax serves all greedy items, and neighbours with the same row and settings (the choices
+        of one request) share one distribution. Only the latest is kept, since each is large.
         """
         best: list[int] | None = None
-        distributions: dict[object, tuple[torch.Tensor | None, torch.Tensor]] = {}
+        latest: tuple[object, tuple[torch.Tensor | None, torch.Tensor]] | None = None
         tokens = []
         for row, item in zip(rows, batch.items, strict=True):
             params = item.seq.params
@@ -152,8 +153,8 @@ class Sampler:
             if params.seed is None:
                 raise ValueError("seed must be set for non-greedy sampling")
             key = (row, params.temperature, params.top_k, params.top_p)
-            if key not in distributions:
-                distributions[key] = _distribution(logits[row], params)
+            if latest is None or latest[0] != key:
+                latest = (key, _distribution(logits[row], params))
             chance = uniform(params.seed, len(item.seq.tokens))
-            tokens.append(_draw(*distributions[key], chance))
+            tokens.append(_draw(*latest[1], chance))
         return tokens

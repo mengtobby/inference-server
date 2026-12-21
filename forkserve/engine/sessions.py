@@ -21,6 +21,7 @@ class Session:
     ttl: float
     children: list[str]
     children_named: int = 0
+    forked_at: int = 0  # tokens it shares with its parent
 
 
 class Sessions:
@@ -107,7 +108,7 @@ class Sessions:
         for child in children:
             child.state = SeqState.FINISHED
             child.last_access = engine.clock()
-            engine._sessions[child.seq_id] = Session(child, session.ttl, [])
+            engine._sessions[child.seq_id] = Session(child, session.ttl, [], forked_at=at)
             session.children.append(child.seq_id)
         engine._forks += n
         return [child.seq_id for child in children]
@@ -123,16 +124,18 @@ class Sessions:
         engine.kv.truncate(seq, to_token)
 
     def delete_session(self, session_id: str) -> None:
-        """Cancel any turn and release the session's cache cold."""
+        """Cancel any turn, drop the session and make its private blocks first to be evicted."""
         engine = cast("Engine", self)
-        seq = engine._session(session_id).seq
+        session = engine._session(session_id)
+        seq = session.seq
         turn = engine._turns.get(seq.seq_id)
         if turn is not None:
             engine.cancel(turn.request_id)
-        if seq.block_table:
-            engine.kv.release(seq, cold=True)
-        else:  # parked or preempted: its blocks are cached but no longer listed here
-            engine.kv.mark_cold(seq.tokens)
+        engine.kv.release(seq)
+        # Its parent and children may be parked, so their blocks can look unused. Do not go below
+        # the point where any of them branched off.
+        family = [engine._sessions[name].forked_at for name in session.children]
+        engine.kv.mark_cold(seq.tokens, keep=max([session.forked_at, *family]))
         parent = engine._sessions.get(seq.parent_id or "")
         if parent is not None and session_id in parent.children:
             parent.children.remove(session_id)

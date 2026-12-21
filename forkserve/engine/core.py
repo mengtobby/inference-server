@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 
 import torch
 
-from forkserve.engine.errors import CapacityError, InvalidRequestError
+from forkserve.engine.admission import Admission
 from forkserve.engine.sequence import SamplingParams, SeqState, Sequence
 from forkserve.engine.sessions import Session, Sessions
 from forkserve.engine.types import (
@@ -24,9 +24,9 @@ from forkserve.engine.types import (
 from forkserve.kvcache.manager import KVCacheManager
 from forkserve.model.qwen import QwenModel
 from forkserve.model.runner import ModelRunner
-from forkserve.sample.sampler import Sampler, usable_rows, validate_params
+from forkserve.sample.sampler import Sampler, usable_rows
 from forkserve.sched.batch import Batch, ScheduledSeq
-from forkserve.sched.scheduler import Scheduler, fits_alone
+from forkserve.sched.scheduler import Scheduler
 
 
 @dataclass
@@ -46,7 +46,7 @@ class Turn:
 _DEFAULT_CONFIG = EngineConfig()
 
 
-class Engine(Sessions):
+class Engine(Sessions, Admission):
     """Serialize all changes to sequences and their cache claims."""
 
     def __init__(
@@ -87,64 +87,6 @@ class Engine(Sessions):
     @staticmethod
     def _id(prefix: str) -> str:
         return prefix + "_" + secrets.token_hex(16)
-
-    def _request_id(self, requested: str | None) -> str:
-        rid = self._id("r") if requested is None else requested
-        if (
-            not isinstance(rid, str)
-            or not rid
-            or any(t.request_id == rid for t in self._turns.values())
-        ):
-            raise InvalidRequestError("invalid or duplicate request id")
-        return rid
-
-    def _validate_n(self, n: int) -> None:
-        if type(n) is not int or not 1 <= n <= self.config.max_n:
-            raise InvalidRequestError("n out of range")
-
-    def _validate_tokens(self, tokens: list[int], empty: bool) -> None:
-        if (
-            not isinstance(tokens, list)
-            or (not empty and not tokens)
-            or any(type(t) is not int or not 0 <= t < self.model.config.vocab_size for t in tokens)
-        ):
-            raise InvalidRequestError("invalid token ids")
-
-    def _validate_length(self, length: int) -> None:
-        if length > self.model.config.max_position_embeddings or not fits_alone(length, self.kv):
-            raise InvalidRequestError("request cannot fit")
-
-    def _params(self, params: SamplingParams) -> SamplingParams:
-        """A private, checked copy. Plain floats, because huge ints break tensor division."""
-        validate_params(params)
-        self._validate_tokens(params.stop_token_ids, True)
-        return replace(
-            params,
-            temperature=float(params.temperature),
-            top_p=float(params.top_p),
-            seed=params.seed if params.seed is not None else secrets.randbits(62),
-            stop_token_ids=params.stop_token_ids.copy(),
-        )
-
-    def _capacity(self) -> None:
-        """Refuse new work when almost no block could be freed for it."""
-        self._queue_capacity()
-        needed = self.config.watermark * self.config.num_blocks
-        available = self.kv.num_free_blocks() + self.kv.num_evictable_blocks()
-        if available < needed:  # only then is it worth counting what idle sessions could give
-            claims = self.idle_claims()
-            available += sum(self.kv.refcount(block) == n for block, n in claims.items())
-        if available < needed:
-            raise CapacityError("cache watermark reached")
-
-    def _queue_capacity(self) -> None:
-        if len(self.scheduler.waiting) >= self.config.max_waiting:
-            raise CapacityError("waiting queue full")
-
-    def _session_capacity(self, new: int) -> None:
-        """Parked sessions use no blocks but still use memory, so their number is limited too."""
-        if len(self._sessions) + new > self.config.max_sessions:
-            raise CapacityError("too many sessions")
 
     def _start(
         self,
@@ -224,14 +166,11 @@ class Engine(Sessions):
         """
         items: list[ScheduledSeq] = []
         rows: list[int] = []
-        usable = usable_rows(logits)
         for row, item in enumerate(batch.items):
-            seq, turn = item.seq, self._turns.get(item.seq.seq_id)
-            if turn is None or seq.num_computed != len(seq.tokens):
-                continue  # its request just failed, or its prompt is not finished
-            if not usable[row]:
-                self._fail_request(turn.request_id, "the model produced no usable scores", events)
-            elif turn.ready:
+            seq, turn = item.seq, self._turns[item.seq.seq_id]
+            if seq.num_computed != len(seq.tokens):
+                continue  # its prompt is not finished
+            if turn.ready:
                 events.append(SessionReady(turn.request_id, seq.seq_id, len(seq.tokens)))
                 self._finish(seq)
             else:
@@ -240,8 +179,7 @@ class Engine(Sessions):
                 rows.extend([row] * len(branches))
         tokens = self.sampler.sample_rows(logits, rows, Batch(items, len(items)))
         for item, token in zip(items, tokens, strict=True):
-            if item.seq.seq_id in self._turns:
-                self._append_token(item.seq, token, events)
+            self._append_token(item.seq, token, events)
 
     def _append_token(self, seq: Sequence, token: int, events: list[Event]) -> None:
         turn = self._turns[seq.seq_id]
@@ -263,11 +201,28 @@ class Engine(Sessions):
         elif seq.state == SeqState.WAITING:  # a choice that was forked off just now
             self.scheduler.add(seq)
 
-    def _fail_request(self, request_id: str, message: str, events: list[Event]) -> None:
-        """End one request with an error and leave all others alone."""
-        for sid in [sid for sid, turn in self._turns.items() if turn.request_id == request_id]:
-            self._finish(self._seqs[sid])
-        events.append(ErrorEvent(request_id, message))
+    def _drop_unusable(self, batch: Batch, usable: list[bool], events: list[Event]) -> None:
+        """Fail the requests whose scores are broken and compute everybody else again.
+
+        Broken scores (NaN or infinity) usually mean broken K/V, which other requests may already
+        share. Nothing in the cache can be trusted, so it is emptied. Healthy requests keep their
+        tokens and only lose time.
+        """
+        queued = [*self.scheduler.running, *self.scheduler.waiting]
+        bad = {
+            self._turns[item.seq.seq_id].request_id
+            for item, fine in zip(batch.items, usable, strict=True)
+            if not fine
+        }
+        logging.error("the model produced unusable scores; emptying the cache")
+        for seq in queued:
+            if self._turns[seq.seq_id].request_id in bad:
+                self._finish(seq)
+        self._empty_cache()
+        for seq in queued:
+            if seq.seq_id in self._turns:
+                self.scheduler.add(seq)
+        events.extend(ErrorEvent(rid, "the model produced no usable scores") for rid in sorted(bad))
 
     def _recover(self, error: Exception) -> list[Event]:
         """Drop every request in flight and start with an empty cache.
@@ -277,22 +232,28 @@ class Engine(Sessions):
         """
         logging.error("engine step failed", exc_info=error)
         requests = {turn.request_id for turn in self._turns.values()}
+        self._empty_cache()
+        self._turns.clear()
+        self._seqs.clear()
+        return [ErrorEvent(rid, "internal engine error") for rid in sorted(requests)]
+
+    def _empty_cache(self) -> None:
+        """Forget all K/V and all queues; tokens, sessions and running totals survive.
+
+        Sequences are reset by hand instead of through the old manager, which may be what failed.
+        The K/V tensor is reused: a new one might not fit next to it, and every block is written
+        before it is read.
+        """
         kv, sched = self.kv.stats(), self.scheduler.stats()
         self._old_cows += kv.cow_copies
         self._old_evictions += kv.evictions
         self._old_dedupes += kv.dedupes
         self._old_preemptions += sched.preemptions
         self._old_followers += sched.follower_skips
-        # Reset by hand instead of asking the old manager, which may be what failed. The K/V
-        # tensor is reused: a new one might not fit next to it, and every block is written
-        # before it is read.
         for seq in [*self._seqs.values(), *(s.seq for s in self._sessions.values())]:
             seq.block_table, seq.num_computed, seq.state = [], 0, SeqState.FINISHED
-        self._turns.clear()
-        self._seqs.clear()
         self._reset_bookkeeping()
         self.runner.kv = self.kv
-        return [ErrorEvent(rid, "internal engine error") for rid in sorted(requests)]
 
     def step(self) -> list[Event]:
         """Schedule one batch, commit its writes, then sample completed rows."""
@@ -317,6 +278,10 @@ class Engine(Sessions):
         batch = self.scheduler.schedule()
         self._account(batch)
         logits = self.runner.forward(batch)
+        usable = usable_rows(logits)
+        if not all(usable):  # checked before anything from this step enters the shared cache
+            self._drop_unusable(batch, usable, events)
+            return
         self.scheduler.on_step_done(batch, [])
         self._record(
             batch, before_kv.cow_copies, before_kv.evictions, before_sched.preemptions, start

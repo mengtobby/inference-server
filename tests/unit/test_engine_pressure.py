@@ -1,6 +1,7 @@
 """Failures, limits and memory pressure: one test per defect found in the core review."""
 
 import math
+from fractions import Fraction
 
 import pytest
 import torch
@@ -98,6 +99,68 @@ def test_unusable_scores_fail_only_their_own_request(model, monkeypatch):
     assert len(tokens_of(events, good)) == 3
 
 
+def test_corrupt_memory_never_reaches_later_requests(model, monkeypatch):
+    """Broken K/V must not stay in the shared cache, where it would break every later match."""
+    prompt = list(range(1, 11))
+    fresh = make_engine(model)
+    reference = fresh.submit(prompt, SamplingParams(max_tokens=4))
+    want = tokens_of(drain(fresh), reference)
+
+    engine = make_engine(model)
+    _, session = engine.create_session(prompt[:8])
+    drain(engine)
+    healthy = engine.submit([50, 51, 52], SamplingParams(max_tokens=8))
+    engine.step()
+    backend = model.backend.forward
+
+    def broken(layer, q, k, v, cache, meta):
+        k = k.clone()
+        k[1:] = math.nan  # row 0 is the healthy request's single token
+        return backend(layer, q, k, v, cache, meta)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(model.backend, "forward", broken)
+        bad = engine.submit([90, 91, 92, 93, 94, 95], SamplingParams(max_tokens=4))
+        events = engine.step()
+    assert errors_of(events) == {bad}
+    events += drain(engine)
+    assert len(tokens_of(events, healthy)) >= 7, "the healthy request goes on"
+    assert not errors_of(events) - {bad}
+    again = engine.submit([90, 91, 92, 93, 94, 95], SamplingParams(max_tokens=4))
+    turn = engine.generate(session, prompt[8:], SamplingParams(max_tokens=4))
+    events = drain(engine)
+    assert not errors_of(events) and len(tokens_of(events, again)) == 4
+    assert tokens_of(events, turn) == want
+
+
+def test_pruning_a_parked_child_leaves_its_parked_parent_warm(model):
+    engine = make_engine(model)
+    _, parent = engine.create_session(list(range(1, 9)))
+    drain(engine)
+    child = engine.fork(parent)[0]
+    engine.generate(child, [40, 41, 42, 43], SamplingParams(max_tokens=2))
+    drain(engine)
+    while engine.reclaim_idle():
+        pass
+    engine.delete_session(child)
+    cold = {n.tokens for n in engine.kv.tree.nodes() if n.last_access == -math.inf}
+    assert cold == {(40, 41, 42, 43)}
+
+
+def test_a_crowd_of_decodes_cannot_starve_a_prompt(model):
+    limits = SchedulerConfig(max_batch_tokens=8, max_num_seqs=16)
+    engine = make_engine(model, blocks=200, scheduler=limits)
+    for start in range(6):
+        engine.submit([start, 7], SamplingParams(max_tokens=100))
+    for _ in range(4):
+        engine.step()
+    late = engine.submit([9, 8, 7, 6, 5, 4], SamplingParams(max_tokens=1))
+    for _ in range(25):
+        if tokens_of(engine.step(), late):
+            return
+    pytest.fail("the prompt starved behind the decodes")
+
+
 def test_extreme_temperatures_are_safe(model):
     engine = make_engine(model)
     huge = engine.submit([1, 2], SamplingParams(max_tokens=2, temperature=10**300, seed=1))
@@ -107,6 +170,8 @@ def test_extreme_temperatures_are_safe(model):
     assert len(tokens_of(events, huge)) == len(tokens_of(events, tiny)) == 2
     with pytest.raises(InvalidRequestError):
         engine.submit([1, 2], SamplingParams(temperature=10**400, seed=1))
+    with pytest.raises(InvalidRequestError):
+        engine.submit([1, 2], SamplingParams(temperature=1, top_p=Fraction(1, 10**400), seed=1))
 
 
 def test_a_long_prompt_does_not_crawl_while_idle_sessions_hold_memory(model):
