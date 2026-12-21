@@ -81,7 +81,8 @@ async def measure(url: str, system: str, config: dict[str, Any], repeat: int) ->
     try:
         before = await scrape(client)
         start = time.perf_counter()
-        nodes = await WORKLOADS[config["workload"]](client, config, config.get("seed", 0))
+        seed = config.get("seed", 0) + repeat
+        nodes = await WORKLOADS[config["workload"]](client, config, seed)
         wall = time.perf_counter() - start
         after = await scrape(client)
         counters = {key: after[key] - before.get(key, 0) for key in after if key.endswith("_total")}
@@ -92,6 +93,7 @@ async def measure(url: str, system: str, config: dict[str, Any], repeat: int) ->
         return {
             "system": system,
             "repeat": repeat,
+            "seed": seed,
             "wall_seconds": wall,
             "nodes": nodes,
             "output_tokens": output,
@@ -158,6 +160,10 @@ def validate(config: dict[str, Any]) -> None:
         value = config.get(key, 3 if key == "repeats" else None)
         if type(value) is not int or value < 1:
             raise ValueError(f"{key} must be a positive integer")
+    if type(config.get("seed", 0)) is not int:
+        raise ValueError("seed must be an integer")
+    if type(config.get("concurrency", 64)) is not int or config.get("concurrency", 64) < 1:
+        raise ValueError("concurrency must be a positive integer")
     if config["vocab_size"] < 2:
         raise ValueError("vocab_size must be at least two")
     if workload == "tree":
