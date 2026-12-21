@@ -21,4 +21,7 @@ prompt work actually computed. Cache hit rate is cached prompt tokens divided by
 using counter differences over the run. Peak referenced blocks is the server's lifetime high-water
 mark. The report gives median and range over repeats; ratios compare only systems in one file.
 CPU results show saved work, not GPU speed. The harness starts one process per selected system and stops
-it even on errors. Configured `fork_offset` removes that many tokens from the end before forking.
+it even on errors. Each repeat uses `seed + repeat`, shared by all systems, to avoid replaying a
+previous repeat's cached prompts. `concurrency` limits simultaneous generation requests in chat,
+best-of-N, and tree workloads (default 64). Trees and siblings run concurrently up to that limit.
+Configured `fork_offset` removes that many tokens from the end before forking.

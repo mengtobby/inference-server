@@ -74,7 +74,10 @@ class Client:
         else:
             path = "/v1/completions"
             body.update(model=self.model, prompt=branch.tokens + append)
+        index = len(self.measurements.outputs)
+        self.measurements.outputs.append([])
         ids = await self._stream(path, body)
+        self.measurements.outputs[index] = ids
         branch.tokens.extend(append + ids)
         return ids
 
@@ -104,5 +107,4 @@ class Client:
                 self.measurements.cached_tokens += usage.get("prompt_tokens_details", {}).get(
                     "cached_tokens", 0
                 )
-        self.measurements.outputs.append(result)
         return result

@@ -12,12 +12,18 @@ def test_smoke(tmp_path: Path):
     model = tmp_path / "model"
     make_model(model)
     config = json.loads(Path("bench/configs/tiny-smoke.json").read_text())
-    config.update(model_dir=str(model), repeats=1)
+    config.update(model_dir=str(model), repeats=2)
     result = asyncio.run(run(config))
-    rows = {row["system"]: row for row in result["repeats"]}
-    assert rows["forkserve"]["prefill_tokens"] < rows["forkserve-noprefix"]["prefill_tokens"]
-    assert rows["forkserve"]["generated_tokens"] == rows["forkserve-noprefix"]["generated_tokens"]
-    assert (
-        rows["forkserve-nofork"]["generated_tokens"]
-        == rows["forkserve-noprefix"]["generated_tokens"]
-    )
+    for repeat in range(2):
+        rows = {row["system"]: row for row in result["repeats"] if row["repeat"] == repeat}
+        assert {row["seed"] for row in rows.values()} == {config["seed"] + repeat}
+        assert rows["forkserve"]["prefill_tokens"] < rows["forkserve-noprefix"]["prefill_tokens"]
+        assert (
+            rows["forkserve"]["generated_tokens"] == rows["forkserve-noprefix"]["generated_tokens"]
+        )
+        assert (
+            rows["forkserve-nofork"]["generated_tokens"]
+            == rows["forkserve-noprefix"]["generated_tokens"]
+        )
+    sessions = [row for row in result["repeats"] if row["system"] == "forkserve"]
+    assert sessions[1]["prefill_tokens"] >= sessions[0]["prefill_tokens"]
