@@ -87,7 +87,7 @@ async def measure(url: str, system: str, config: dict[str, Any], repeat: int) ->
         after = await scrape(client)
         counters = {key: after[key] - before.get(key, 0) for key in after if key.endswith("_total")}
         m = client.measurements
-        prompt = counters.get("forkserve_prompt_tokens_total")
+        computed = counters.get("forkserve_computed_prefill_tokens_total")
         cached = counters.get("forkserve_cached_prompt_tokens_total")
         output = sum(map(len, m.outputs))
         return {
@@ -104,8 +104,11 @@ async def measure(url: str, system: str, config: dict[str, Any], repeat: int) ->
             "itl_p50": percentile(m.itl, 50),
             "itl_p99": percentile(m.itl, 99),
             "cached_tokens": cached,
-            "cache_hit_rate": cached / prompt if cached is not None and prompt else None,
-            "prefill_tokens": counters.get("forkserve_computed_prefill_tokens_total"),
+            "cache_hit_rate": (
+                1 - computed / m.prompt_tokens if computed is not None and m.prompt_tokens else None
+            ),
+            "prompt_tokens": m.prompt_tokens,
+            "prefill_tokens": computed,
             "counters": counters,
             "peak_referenced_blocks": after.get("forkserve_peak_referenced_blocks"),
             "generated_tokens": m.outputs,

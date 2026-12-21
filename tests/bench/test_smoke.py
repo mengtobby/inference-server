@@ -27,3 +27,19 @@ def test_smoke(tmp_path: Path):
         )
     sessions = [row for row in result["repeats"] if row["system"] == "forkserve"]
     assert sessions[1]["prefill_tokens"] >= sessions[0]["prefill_tokens"]
+
+    # Independent prompts have no useful prefix reuse, including in sessions mode.
+    chat_config = {
+        "workload": "chat",
+        "model_dir": str(model),
+        "vocab_size": 256,
+        "prefix_length": 32,
+        "requests": 2,
+        "output_tokens": 2,
+        "seed": 17,
+        "repeats": 1,
+    }
+    chat_result = asyncio.run(run(chat_config, system="forkserve"))
+    chat_row = chat_result["repeats"][0]
+    assert chat_row["prefill_tokens"] == chat_row["prompt_tokens"] == 64
+    assert chat_row["cache_hit_rate"] == 0
