@@ -1,14 +1,13 @@
 """Sequence claims, copy-on-write, and exact-token prefix reuse."""
 
+import itertools
 import math
 import time
-import weakref
 from collections import Counter
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass, replace
-from functools import partial
 
-from forkserve.engine.sequence import SeqState, Sequence
+from forkserve.engine.sequence import Sequence
 from forkserve.kvcache.allocator import BlockAllocator
 from forkserve.kvcache.prefix_tree import PrefixNode, PrefixTree
 
@@ -44,7 +43,7 @@ class KVCacheManager:
         self.tree = PrefixTree()
         self.live: dict[str, Sequence] = {}
         self._copies: list[tuple[int, int, int]] = []
-        self._fork_ids: dict[str, tuple[int, list[weakref.ReferenceType[Sequence]]]] = {}
+        self._child_serial = itertools.count(1)
         self._cow = self._evictions = self._dedupes = 0
 
     def num_free_blocks(self) -> int:
@@ -227,51 +226,55 @@ class KVCacheManager:
             index += 1
         self._register(seq)
 
-    def fork(self, seq: Sequence, at_token: int, n: int, fork_group_id: str) -> list[Sequence]:
-        """Share the computed prefix with children without allocating physical blocks."""
+    def fork(
+        self,
+        seq: Sequence,
+        at_token: int,
+        n: int,
+        fork_group_id: str,
+        child_ids: list[str] | None = None,
+    ) -> list[Sequence]:
+        """Create n children that share the first at_token tokens. Allocates no blocks.
+
+        This only copies the list of block numbers and raises each block's refcount. A child gets
+        its own copy of a block later, and only if it writes into it (see reserve).
+        """
         if not 0 < at_token <= len(seq.tokens) or n < 1:
             raise ValueError("invalid fork")
+        ids = child_ids or [f"{seq.seq_id}.{next(self._child_serial)}" for _ in range(n)]
+        if len(ids) != n or len(set(ids)) != n or any(name in self.live for name in ids):
+            raise ValueError("child ids must be n new, distinct names")
         computed = min(at_token, seq.num_computed)
         blocks = seq.block_table[: (computed + self.block_size - 1) // self.block_size]
-        children: list[Sequence] = []
-        for _ in range(n):
-            key = seq.seq_id
-            previous = self._fork_ids.get(key)
-            index = (previous[0] if previous is not None else 0) + 1
-            child = Sequence(
-                f"{seq.seq_id}.{index}",
-                seq.tokens[:at_token],
-                computed,
-                blocks.copy(),
-                replace(seq.params, stop_token_ids=seq.params.stop_token_ids.copy()),
-                SeqState.WAITING,
-                seq.seq_id,
-                fork_group_id,
-                seq.is_session,
-                seq.last_access,
-            )
-            refs = previous[1] if previous is not None else []
-            if not any(ref() is seq for ref in refs):
-                refs.append(weakref.ref(seq, partial(self._prune_forks, key)))
-            refs.append(weakref.ref(child, partial(self._prune_forks, key)))
-            self._fork_ids[key] = (index, refs)
-            for block in blocks:
-                self._claim(block)
-                node = self.tree.node_for_block(block)
-                if node is not None:
-                    self.tree.touch(node, self.clock())
-            self._register(child)
-            children.append(child)
-        return children
+        return [self._child(seq, name, at_token, computed, blocks, fork_group_id) for name in ids]
 
-    def _prune_forks(self, key: str, _ref: weakref.ReferenceType[Sequence]) -> None:
-        entry = self._fork_ids.get(key)
-        if entry is not None:
-            refs = [ref for ref in entry[1] if ref() is not None]
-            if refs:
-                self._fork_ids[key] = (entry[0], refs)
-            else:
-                del self._fork_ids[key]
+    def _child(
+        self,
+        parent: Sequence,
+        name: str,
+        at_token: int,
+        computed: int,
+        blocks: list[int],
+        group: str,
+    ) -> Sequence:
+        child = Sequence(
+            seq_id=name,
+            tokens=parent.tokens[:at_token],
+            num_computed=computed,
+            block_table=blocks.copy(),
+            params=replace(parent.params, stop_token_ids=parent.params.stop_token_ids.copy()),
+            parent_id=parent.seq_id,
+            fork_group_id=group,
+            is_session=parent.is_session,
+            last_access=parent.last_access,
+        )
+        for block in blocks:
+            self._claim(block)
+            node = self.tree.node_for_block(block)
+            if node is not None:
+                self.tree.touch(node, self.clock())
+        self._register(child)
+        return child
 
     def truncate(self, seq: Sequence, to_token: int) -> None:
         """Drop claims beyond the new end; a sealed tail stays protected."""

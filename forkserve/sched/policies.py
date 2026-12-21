@@ -37,6 +37,9 @@ class ForkAffinityPolicy:
         self, waiting: list[Sequence], running: list[Sequence], kv: KVCacheManager
     ) -> list[Sequence]:
         """Prefer preempted and active siblings; age prevents indefinite overtaking."""
+        if all(s.fork_group_id is None and s.state != SeqState.PREEMPTED for s in waiting):
+            self._overtakes = {}
+            return waiting.copy()  # nothing to reorder, so arrival order stands
         ids = {seq.seq_id for seq in waiting}
         self._overtakes = {key: value for key, value in self._overtakes.items() if key in ids}
         active = {seq.fork_group_id for seq in running if seq.fork_group_id is not None}
@@ -48,7 +51,6 @@ class ForkAffinityPolicy:
                 s.state != SeqState.PREEMPTED,
                 s.fork_group_id not in active,
                 positions[s.seq_id],
-                -kv.peek_prefix(s.tokens),
             ),
         )
         result = self._group_siblings(result, active, kv)
