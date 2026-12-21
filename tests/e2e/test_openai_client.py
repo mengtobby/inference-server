@@ -1,6 +1,7 @@
 """Exercise a real socket with the official OpenAI client."""
 
 import json
+import re
 import socket
 import threading
 import time
@@ -13,6 +14,16 @@ import uvicorn
 from tests.e2e.helpers import client_at
 
 pytest_plugins = ("tests.e2e.helpers",)
+
+
+LONG = 240  # the tiny model allows 256 tokens in all
+
+
+def output_tokens(url: str) -> float:
+    """Tokens generated since the server started."""
+    match = re.search(r"^forkserve_output_tokens_total (\S+)", httpx.get(url).text, re.M)
+    assert match is not None
+    return float(match[1])
 
 
 def test_openai_client(tiny_checkpoint: Path) -> None:
@@ -58,7 +69,9 @@ def test_openai_client(tiny_checkpoint: Path) -> None:
             )
         )
         assert chat_chunks[-1].choices[0].finish_reason == "length"
-        payload = json.dumps({"prompt": "hello", "max_tokens": 100}).encode()
+        url = f"http://127.0.0.1:{port}/metrics"
+        produced = output_tokens(url)
+        payload = json.dumps({"prompt": "hello", "max_tokens": LONG}).encode()
         disconnected = socket.create_connection(("127.0.0.1", port))
         disconnected.sendall(
             b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
@@ -91,7 +104,7 @@ def test_openai_client(tiny_checkpoint: Path) -> None:
         with httpx.stream(
             "POST",
             f"http://127.0.0.1:{port}/v1/completions",
-            json={"prompt": "hello", "max_tokens": 100, "stream": True},
+            json={"prompt": "hello", "max_tokens": LONG, "stream": True},
         ) as stream:
             next(stream.iter_lines())
         deadline = time.monotonic() + 30
@@ -106,6 +119,8 @@ def test_openai_client(tiny_checkpoint: Path) -> None:
             time.sleep(0.01)
         else:
             raise AssertionError("disconnected request remained active")
+        # Both requests asked for LONG tokens. Far fewer means they were really stopped.
+        assert output_tokens(url) - produced < LONG
     finally:
         server.should_exit = True
         thread.join(timeout=30)

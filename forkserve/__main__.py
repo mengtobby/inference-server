@@ -28,14 +28,15 @@ def main() -> None:
     )
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--dtype", choices=("float32", "float16", "bfloat16"), default="float32")
-    parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument("--threads", type=int, help="CPU threads (default: chosen by PyTorch)")
     parser.add_argument("--trace-file", type=Path)
     parser.add_argument("--no-prefix-cache", action="store_true")
     parser.add_argument("--ignore-eos", action="store_true")
     args = parser.parse_args()
-    if args.threads < 1:
-        parser.error("--threads must be positive")
-    torch.set_num_threads(args.threads)
+    if args.threads is not None:
+        if args.threads < 1:
+            parser.error("--threads must be positive")
+        torch.set_num_threads(args.threads)
     model_dir = args.model_dir if args.model_dir is not None else resolve_model_dir()
     config = load_config(model_dir)
     dtype = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}[

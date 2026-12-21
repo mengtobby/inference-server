@@ -79,6 +79,7 @@ class EngineThread:
                     if not isinstance(rid, str) or not rid or rid in self._subscribers:
                         raise ValueError("submit must return a unique request ID")
                     self._subscribers[rid] = callback
+                self._observe()  # before the reply, so a caller always sees current metrics
                 future.set_result(result)
             except ForkserveError as error:
                 future.set_exception(error)
@@ -116,11 +117,15 @@ class EngineThread:
         for event in events:
             if isinstance(event, ErrorEvent) or event.request_id not in active:
                 self._subscribers.pop(event.request_id, None)
+        self._observe()
+
+    def _observe(self) -> None:
+        """Report the engine's state after anything that may have changed it, not only steps."""
         if self._on_step is not None:
             try:
                 self._on_step(self._engine.stats())
             except Exception:
-                _LOG.exception("engine step observer failed")
+                _LOG.exception("engine observer failed")
 
     def _run(self) -> None:
         while not self._stopped:
@@ -158,6 +163,7 @@ class EngineThread:
             item = self._queue.get(timeout=timeout)
         except queue.Empty:
             self._engine.expire_sessions()
+            self._observe()
             return
         if item is not None:
             item(self._stopped)
