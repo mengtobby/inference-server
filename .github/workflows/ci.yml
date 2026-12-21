@@ -1,0 +1,40 @@
+# Lint, types and tests run as separate jobs so they finish in parallel.
+# Tests marked `gpu` are excluded; tests marked `model` skip because the runner has no checkpoint.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: lint
+            run: .venv/bin/python -m ruff check . && .venv/bin/python -m ruff format --check .
+          - name: types
+            run: .venv/bin/python -m mypy forkserve
+          - name: tests
+            run: .venv/bin/python -m pytest -q -n auto -m "not gpu" --cov --cov-fail-under=80
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      # The default Linux torch wheel is the large CUDA build, so install the CPU build first.
+      - name: Install
+        run: |
+          uv venv --python 3.12
+          uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+          uv pip install -e . --group dev
+      - name: ${{ matrix.name }}
+        run: ${{ matrix.run }}
