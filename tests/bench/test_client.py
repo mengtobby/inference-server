@@ -45,3 +45,36 @@ def test_session_create_latency_is_inherited_and_charged_once(monkeypatch):
             await client.close()
 
     asyncio.run(exercise())
+
+
+def test_keys_seeds_and_usage_only_events():
+    """Outputs and seeds are named by position, whatever order the answers arrive in."""
+    seeds = []
+
+    def handler(request):
+        seeds.append(json.loads(request.content)["seed"])
+        events = [
+            {"choices": [{"token_ids": [7]}], "usage": None},
+            {"choices": [], "usage": {"prompt_tokens_details": {"cached_tokens": 5}}},
+        ]
+        return httpx.Response(200, text="".join(f"data: {json.dumps(e)}\n\n" for e in events))
+
+    async def exercise(reverse):
+        client = Client("http://test", "resend", temperature=0.8)
+        await client.http.aclose()
+        client.http = httpx.AsyncClient(
+            base_url="http://test", transport=httpx.MockTransport(handler)
+        )
+        root = await client.create([1, 2])
+        children = await client.fork(root, 2)
+        for child in reversed(children) if reverse else children:
+            await client.generate(child, [], 1)
+        await client.generate(children[0], [], 1)
+        await client.close()
+        return client.measurements
+
+    forward, backward = asyncio.run(exercise(False)), asyncio.run(exercise(True))
+    assert forward.outputs == backward.outputs == {"0.0:0": [7], "0.0:1": [7], "0.1:0": [7]}
+    assert forward.cached_tokens == 15
+    assert seeds[:3] == [seeds[4], seeds[3], seeds[5]]
+    assert len(set(seeds)) == 3

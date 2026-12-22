@@ -1,0 +1,1 @@
+{"workload":"best_of_n","vocab_size":151936,"prefix_length":512,"requests":2,"samples":8,"temperature":0.8,"output_tokens":8,"seed":7,"repeats":3,"dtype":"float32"}

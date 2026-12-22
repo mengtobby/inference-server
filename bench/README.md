@@ -29,5 +29,11 @@ mark. The report gives median and range over repeats; ratios compare only system
 CPU results show saved work, not GPU speed. The harness starts one process per selected system and stops
 it even on errors. Each repeat uses `seed + repeat`, shared by all systems, to avoid replaying a
 previous repeat's cached prompts. `concurrency` limits simultaneous generation requests in chat,
-best-of-N, and tree workloads (default 64). Trees and siblings run concurrently up to that limit.
+agent, best-of-N, and tree workloads (default 64). Trees and siblings run concurrently up to that limit.
 Configured `fork_offset` removes that many tokens from the end before forking.
+Agents run independently: `tool_wait` is the time a tool call takes, either a fixed number of
+seconds or a `[low, high]` range drawn from the seed. `temperature` (default 0) applies to every
+generation; each one gets its own seed, derived from its position in the workload. The result file
+stores outputs under the same position ("0.2:1" is the second turn of the third fork of the first
+prompt), so systems can be compared output by output. The report's "Same output" column does that
+against the first system in the file.

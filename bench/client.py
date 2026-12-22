@@ -2,6 +2,7 @@
 
 import json
 import time
+import zlib
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -10,18 +11,25 @@ import httpx
 
 @dataclass
 class Branch:
-    """Keep the full history so stateless servers can reproduce a session."""
+    """Keep the full history so stateless servers can reproduce a session.
+
+    `key` is the branch's position in the workload ("0.2" is the third fork of the
+    first prompt). It does not depend on timing, so outputs and seeds line up across systems.
+    """
 
     tokens: list[int]
     session_id: str | None = None
     pending_latency: float = 0.0
+    key: str = ""
+    forks: int = 0
+    turns: int = 0
 
 
 @dataclass
 class Measurements:
     ttft: list[float] = field(default_factory=list)
     itl: list[float] = field(default_factory=list)
-    outputs: list[list[int]] = field(default_factory=list)
+    outputs: dict[str, list[int]] = field(default_factory=dict)
     cached_tokens: int = 0
     prompt_tokens: int = 0
 
@@ -29,12 +37,16 @@ class Measurements:
 class Client:
     """Drive either sessions or full-prompt completions with the same histories."""
 
-    def __init__(self, base_url: str, mode: str, model: str = "forkserve") -> None:
+    def __init__(
+        self, base_url: str, mode: str, model: str = "forkserve", temperature: float = 0.0
+    ) -> None:
         if mode not in ("sessions", "resend"):
             raise ValueError("mode must be sessions or resend")
         self.http = httpx.AsyncClient(base_url=base_url, timeout=120)
         self.mode, self.model = mode, model
+        self.temperature = temperature
         self.measurements = Measurements()
+        self._roots = 0
 
     async def close(self) -> None:
         await self.http.aclose()
@@ -45,16 +57,20 @@ class Client:
         return response.json()
 
     async def create(self, tokens: list[int]) -> Branch:
+        key = str(self._roots)
+        self._roots += 1
         if self.mode == "resend":
-            return Branch(tokens.copy())
+            return Branch(tokens.copy(), key=key)
         start = time.perf_counter()
         data = await self.request("POST", "/v1/sessions", json={"prompt": tokens})
-        return Branch(tokens.copy(), data["session_id"], time.perf_counter() - start)
+        return Branch(tokens.copy(), data["session_id"], time.perf_counter() - start, key)
 
     async def fork(self, parent: Branch, count: int, at: int | None = None) -> list[Branch]:
         point = len(parent.tokens) if at is None else at
         if not 1 <= point <= len(parent.tokens):
             raise ValueError("invalid fork point")
+        first = parent.forks
+        parent.forks += count
         ids: list[str | None] = [None] * count
         if self.mode == "sessions":
             data = await self.request(
@@ -63,14 +79,24 @@ class Client:
                 json={"n": count, "at_token": point},
             )
             ids = data["children"]
-        return [Branch(parent.tokens[:point], sid, parent.pending_latency) for sid in ids]
+        return [
+            Branch(parent.tokens[:point], sid, parent.pending_latency, f"{parent.key}.{first + i}")
+            for i, sid in enumerate(ids)
+        ]
 
     async def delete(self, branch: Branch) -> None:
         if branch.session_id is not None:
             await self.request("DELETE", f"/v1/sessions/{branch.session_id}")
 
     async def generate(self, branch: Branch, append: list[int], count: int) -> list[int]:
-        body: dict[str, Any] = {"max_tokens": count, "temperature": 0, "stream": True}
+        output = f"{branch.key}:{branch.turns}"
+        branch.turns += 1
+        body: dict[str, Any] = {
+            "max_tokens": count,
+            "temperature": self.temperature,
+            "seed": zlib.crc32(output.encode()),
+            "stream": True,
+        }
         if self.mode == "sessions":
             path = f"/v1/sessions/{branch.session_id}/generate"
             body["append"] = append
@@ -80,10 +106,8 @@ class Client:
         self.measurements.prompt_tokens += len(branch.tokens) + len(append)
         pending_latency = branch.pending_latency
         branch.pending_latency = 0.0
-        index = len(self.measurements.outputs)
-        self.measurements.outputs.append([])
         ids = await self._stream(path, body, pending_latency)
-        self.measurements.outputs[index] = ids
+        self.measurements.outputs[output] = ids
         branch.tokens.extend(append + ids)
         return ids
 
@@ -97,6 +121,9 @@ class Client:
                 if not line.startswith("data:") or line[5:].strip() == "[DONE]":
                     continue
                 event = json.loads(line[5:])
+                self._count_cached(event)
+                if self.mode == "resend" and not event.get("choices"):
+                    continue  # A usage-only event, which OpenAI-style servers may send last.
                 chunk = event if self.mode == "sessions" else event["choices"][0]
                 ids = chunk.get("token_ids")
                 if ids is None:
@@ -109,8 +136,8 @@ class Client:
                         self.measurements.itl.append(now - previous)
                     previous = now
                     result.append(token)
-                usage = event.get("usage", {})
-                self.measurements.cached_tokens += usage.get("prompt_tokens_details", {}).get(
-                    "cached_tokens", 0
-                )
         return result
+
+    def _count_cached(self, event: dict[str, Any]) -> None:
+        details = (event.get("usage") or {}).get("prompt_tokens_details") or {}
+        self.measurements.cached_tokens += details.get("cached_tokens") or 0

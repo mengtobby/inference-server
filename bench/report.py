@@ -6,11 +6,26 @@ from pathlib import Path
 from typing import Any
 
 
+def agreement(result: dict[str, Any], name: str) -> str:
+    """Count generations whose tokens equal the first system's, over all repeats."""
+    rows = result.get("repeats", [])
+    reference = next(iter(result["summary"]))
+    expected = {r["repeat"]: r["generated_tokens"] for r in rows if r["system"] == reference}
+    same = total = 0
+    for row in rows:
+        if row["system"] == name:
+            for key, ids in expected[row["repeat"]].items():
+                total += 1
+                same += row["generated_tokens"].get(key) == ids
+    return f"{same}/{total}" if total else "n/a"
+
+
 def render(result: dict[str, Any]) -> str:
     """Compare systems only within this result's shared configuration."""
     lines = [
-        "| System | Output tokens/s median (range) | Prefill tokens median (range) | Ratio |",
-        "| --- | ---: | ---: | ---: |",
+        "| System | Output tokens/s median (range) | Prefill tokens median (range) "
+        "| Ratio | Same output |",
+        "| --- | ---: | ---: | ---: | ---: |",
     ]
     summary = result["summary"]
     baseline = (
@@ -27,7 +42,7 @@ def render(result: dict[str, Any]) -> str:
         ratio = f"{rate['median'] / baseline:.2f}x" if baseline else "n/a"
         lines.append(
             f"| {name} | {rate['median']:.2f} ({rate['min']:.2f}-{rate['max']:.2f}) "
-            f"| {formatted} | {ratio} |"
+            f"| {formatted} | {ratio} | {agreement(result, name)} |"
         )
     return "\n".join(lines)
 
