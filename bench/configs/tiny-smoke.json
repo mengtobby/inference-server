@@ -1,0 +1,1 @@
+{"workload":"tree","model_dir":"bench/tiny-model","vocab_size":256,"prefix_length":32,"branching":2,"depth":2,"keep":1,"trees":1,"fork_offset":0,"output_tokens":2,"seed":7,"repeats":3,"dtype":"float32"}

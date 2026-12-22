@@ -1,0 +1,160 @@
+"""Deterministic workloads and reporting do not require model dependencies."""
+
+import asyncio
+
+from bench.client import Branch
+from bench.report import render
+from bench.run_bench import percentile
+from bench.workloads import agent, best_of_n, chat, tree
+
+
+class FakeClient:
+    def __init__(self):
+        self.calls = []
+
+    async def create(self, tokens):
+        self.calls.append(("create", tokens.copy()))
+        return Branch(tokens.copy())
+
+    async def fork(self, parent, count, at=None):
+        point = len(parent.tokens) if at is None else at
+        self.calls.append(("fork", count, point))
+        return [Branch(parent.tokens[:point]) for _ in range(count)]
+
+    async def generate(self, branch, append, count):
+        self.calls.append(("generate", branch.tokens.copy(), append.copy(), count))
+        branch.tokens.extend(append + [4] * count)
+        return [4] * count
+
+    async def delete(self, branch):
+        self.calls.append(("delete", branch.tokens.copy()))
+
+
+def test_workloads_deterministic_and_counts():
+    config = {
+        "prefix_length": 16,
+        "vocab_size": 32,
+        "output_tokens": 2,
+        "requests": 2,
+        "samples": 3,
+        "agents": 2,
+        "steps": 3,
+        "tool_tokens": 2,
+        "tool_wait": 0,
+        "branching": 3,
+        "depth": 3,
+        "keep": 2,
+        "trees": 2,
+        "fork_offset": 1,
+    }
+    for module, expected in [(chat, 2), (agent, 6), (best_of_n, 6), (tree, 32)]:
+        first, second = FakeClient(), FakeClient()
+        assert asyncio.run(module.run(first, config, 7)) == expected
+        assert asyncio.run(module.run(second, config, 7)) == expected
+        assert first.calls == second.calls
+        assert sum(call[0] == "generate" for call in first.calls) == expected
+
+
+def test_percentile_and_report():
+    assert percentile([], 50) is None
+    assert percentile([0, 10], 99) == 9.9
+    sample = {"median": 2, "min": 1, "max": 3}
+    result = {
+        "summary": {
+            "forkserve-noprefix": {"output_tokens_per_second": sample, "prefill_tokens": sample},
+            "forkserve": {"output_tokens_per_second": sample, "prefill_tokens": sample},
+        }
+    }
+    output = render(result)
+    assert "forkserve-noprefix" in output
+    assert "1.00x" in output
+
+
+class OverlapClient(FakeClient):
+    def __init__(self, fail=False):
+        super().__init__()
+        self.active = 0
+        self.peak = 0
+        self.open_branches = set()
+        self.fail = fail
+
+    async def create(self, tokens):
+        branch = await super().create(tokens)
+        self.open_branches.add(id(branch))
+        return branch
+
+    async def fork(self, parent, count, at=None):
+        children = await super().fork(parent, count, at)
+        self.open_branches.update(map(id, children))
+        return children
+
+    async def generate(self, branch, append, count):
+        self.active += 1
+        self.peak = max(self.active, self.peak)
+        try:
+            await asyncio.sleep(0.001)
+            if self.fail:
+                raise RuntimeError("generation failed")
+            return await super().generate(branch, append, count)
+        finally:
+            self.active -= 1
+
+    async def delete(self, branch):
+        assert self.active == 0 or not self.fail
+        self.open_branches.remove(id(branch))
+        await super().delete(branch)
+
+
+def test_concurrent_workloads_and_limit():
+    config = {
+        "prefix_length": 16,
+        "vocab_size": 32,
+        "output_tokens": 2,
+        "requests": 4,
+        "samples": 4,
+        "branching": 3,
+        "depth": 2,
+        "keep": 2,
+        "trees": 2,
+        "concurrency": 2,
+    }
+    for module in (chat, best_of_n, tree):
+        client = OverlapClient()
+        asyncio.run(module.run(client, config, 7))
+        assert client.peak == 2
+        assert not client.open_branches
+
+
+def test_failed_generation_cleans_up_after_siblings_finish():
+    import pytest
+
+    config = {
+        "prefix_length": 16,
+        "vocab_size": 32,
+        "output_tokens": 2,
+        "requests": 1,
+        "samples": 3,
+        "concurrency": 3,
+    }
+    client = OverlapClient(fail=True)
+    with pytest.raises(RuntimeError, match="generation failed"):
+        asyncio.run(best_of_n.run(client, config, 7))
+    assert not client.open_branches
+    assert client.active == 0
+
+
+def test_tree_roots_overlap():
+    config = {
+        "prefix_length": 16,
+        "vocab_size": 32,
+        "output_tokens": 2,
+        "branching": 2,
+        "depth": 0,
+        "keep": 1,
+        "trees": 3,
+        "concurrency": 2,
+    }
+    client = OverlapClient()
+    assert asyncio.run(tree.run(client, config, 7)) == 3
+    assert client.peak == 2
+    assert not client.open_branches
