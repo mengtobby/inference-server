@@ -1,6 +1,7 @@
 """Persistent session operations, including cache parking and expiration."""
 
 import math
+from collections import Counter
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -20,6 +21,7 @@ class Session:
     ttl: float
     children: list[str]
     children_named: int = 0
+    forked_at: int = 0  # tokens it shares with its parent
 
 
 class Sessions:
@@ -67,7 +69,11 @@ class Sessions:
         params: SamplingParams,
         request_id: str | None = None,
     ) -> str:
-        """Append a turn and queue generation, retaining the resulting tokens."""
+        """Append a turn and queue generation, retaining the resulting tokens.
+
+        The appended tokens join the session at once and stay even if the turn is cancelled or
+        fails. To undo a turn, truncate the session back to its earlier length.
+        """
         engine = cast("Engine", self)
         session = engine._session(session_id)
         seq = session.seq
@@ -76,6 +82,7 @@ class Sessions:
         engine._validate_tokens(append, True)
         copied = engine._params(params)
         engine._validate_length(len(seq.tokens) + len(append) + copied.max_tokens)
+        engine._queue_capacity()
         rid = engine._request_id(request_id)
         seq.tokens.extend(append)
         seq.params = copied
@@ -101,7 +108,7 @@ class Sessions:
         for child in children:
             child.state = SeqState.FINISHED
             child.last_access = engine.clock()
-            engine._sessions[child.seq_id] = Session(child, session.ttl, [])
+            engine._sessions[child.seq_id] = Session(child, session.ttl, [], forked_at=at)
             session.children.append(child.seq_id)
         engine._forks += n
         return [child.seq_id for child in children]
@@ -117,13 +124,18 @@ class Sessions:
         engine.kv.truncate(seq, to_token)
 
     def delete_session(self, session_id: str) -> None:
-        """Cancel any turn and release the session's cache cold."""
+        """Cancel any turn, drop the session and make its private blocks first to be evicted."""
         engine = cast("Engine", self)
-        seq = engine._session(session_id).seq
+        session = engine._session(session_id)
+        seq = session.seq
         turn = engine._turns.get(seq.seq_id)
         if turn is not None:
             engine.cancel(turn.request_id)
-        engine.kv.release(seq, cold=True)
+        engine.kv.release(seq)
+        # Its parent and children may be parked, so their blocks can look unused. Do not go below
+        # the point where any of them branched off.
+        family = [engine._sessions[name].forked_at for name in session.children]
+        engine.kv.mark_cold(seq.tokens, keep=max([session.forked_at, *family]))
         parent = engine._sessions.get(seq.parent_id or "")
         if parent is not None and session_id in parent.children:
             parent.children.remove(session_id)
@@ -163,16 +175,38 @@ class Sessions:
         for sid in expired:
             engine.delete_session(sid)
 
-    def reclaim_idle(self) -> bool:
-        """Park the least recently accessed idle session that owns blocks."""
+    def _idle(self) -> list[Sequence]:
+        """Idle sessions that hold blocks, longest idle first."""
         engine = cast("Engine", self)
-        candidates = [
+        idle = [
             s.seq
-            for s in engine._sessions.values()
-            if s.seq.seq_id not in engine._turns and s.seq.block_table
+            for sid, s in engine._sessions.items()
+            if sid not in engine._turns and s.seq.block_table
         ]
-        if not candidates:
-            return False
-        engine.kv.release(min(candidates, key=lambda s: s.last_access))
-        engine._parks += 1
-        return True
+        return sorted(idle, key=lambda seq: seq.last_access)
+
+    def idle_claims(self) -> Counter[int]:
+        """How many idle sessions hold each block. If that is all its users, it can be freed."""
+        return Counter(block for seq in self._idle() for block in seq.block_table)
+
+    def reclaim_idle(self, shortage: int = 1) -> bool:
+        """Park the longest-idle sessions until `shortage` more blocks can be reused.
+
+        A parked session keeps its tokens and gives up its blocks. Sessions whose blocks are all
+        in use by running work are skipped, because parking them would free nothing. Returns
+        False when no session was parked.
+        """
+        engine = cast("Engine", self)
+        kv, claims = engine.kv, self.idle_claims()
+        parked = gained = 0
+        for seq in self._idle():
+            # The last block has the fewest users, so it decides whether anything can be freed.
+            last = seq.block_table[-1]
+            if gained >= shortage or kv.refcount(last) != claims[last]:
+                continue
+            claims.subtract(seq.block_table)
+            gained += kv.num_reclaimable_by_release(seq)
+            kv.release(seq)
+            parked += 1
+        engine._parks += parked
+        return parked > 0

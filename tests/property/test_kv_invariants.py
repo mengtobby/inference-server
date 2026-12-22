@@ -99,7 +99,9 @@ class CacheMachine(RuleBasedStateMachine):
     def release(self, index: int, cold: bool) -> None:
         seq = self.pick(index)
         if seq is not None:
-            self.kv.release(seq, cold)
+            self.kv.release(seq)
+            if cold:
+                self.kv.mark_cold(seq.tokens, keep=len(seq.tokens) // 2)
 
     @rule(index=st.integers(0, 100))
     def attach(self, index: int) -> None:

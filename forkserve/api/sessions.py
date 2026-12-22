@@ -10,7 +10,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 
 from forkserve.api.bridge import Bridge, invoke, params, stops, tokens
-from forkserve.api.completions import events, sse, usage
+from forkserve.api.completions import EngineFailedError, events, sse, sse_failure, usage
 from forkserve.api.detokenize import IncrementalDetokenizer
 from forkserve.api.schemas import Fork, SessionCreate, SessionGenerate, Truncate
 from forkserve.engine.types import ErrorEvent, SessionReady
@@ -98,6 +98,10 @@ async def generate(request: Request, session_id: str, body: SessionGenerate) -> 
                     yield json.dumps(chunk)
             if body.stream:
                 yield "data: [DONE]\n\n"
+        except EngineFailedError:
+            if not body.stream:
+                raise
+            yield sse_failure()
         finally:
             await asyncio.shield(bridge.cancel())
 

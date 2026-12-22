@@ -1,10 +1,14 @@
 """Deterministic workloads and reporting do not require model dependencies."""
 
 import asyncio
+import json
+from pathlib import Path
+
+import pytest
 
 from bench.client import Branch
 from bench.report import render
-from bench.run_bench import percentile
+from bench.run_bench import WORKLOADS, percentile, server, validate, wait_ready
 from bench.workloads import agent, best_of_n, chat, tree
 
 
@@ -126,8 +130,6 @@ def test_concurrent_workloads_and_limit():
 
 
 def test_failed_generation_cleans_up_after_siblings_finish():
-    import pytest
-
     config = {
         "prefix_length": 16,
         "vocab_size": 32,
@@ -158,3 +160,70 @@ def test_tree_roots_overlap():
     assert asyncio.run(tree.run(client, config, 7)) == 3
     assert client.peak == 2
     assert not client.open_branches
+
+
+def test_agents_do_not_wait_for_each_other(monkeypatch):
+    """A slow tool call delays its own agent only."""
+    finished = []
+
+    class Slow(FakeClient):
+        async def fork(self, parent, count, at=None):
+            branches = await super().fork(parent, count, at)
+            for i, branch in enumerate(branches):
+                branch.key = str(i)
+            return branches
+
+        async def generate(self, branch, append, count):
+            finished.append(branch.key)
+            return await super().generate(branch, append, count)
+
+    waits = iter([0.2, 0.0, 0.0, 0.0])
+    monkeypatch.setattr(agent.random.Random, "uniform", lambda self, low, high: next(waits))
+    config = {
+        "prefix_length": 4,
+        "vocab_size": 32,
+        "output_tokens": 1,
+        "agents": 2,
+        "steps": 3,
+        "tool_tokens": 2,
+        "tool_wait": [0, 1],
+    }
+    assert asyncio.run(agent.run(Slow(), config, 7)) == 6
+    assert finished == ["0", "1", "1", "1", "0", "0"]
+
+
+@pytest.mark.parametrize("wait", [-1, [2, 1], [1], "1", True, [0, None]])
+def test_bad_tool_wait_is_rejected(wait):
+    config = json.loads(Path("bench/configs/cpu-agent.json").read_text(encoding="utf-8"))
+    with pytest.raises(ValueError, match="tool_wait"):
+        validate({**config, "tool_wait": wait})
+
+
+def test_committed_configs_are_valid_and_cover_every_workload():
+    seen = set()
+    for path in Path("bench/configs").glob("*.json"):
+        config = json.loads(path.read_text(encoding="utf-8"))
+        validate(config)
+        seen.add(config["workload"])
+    assert seen == set(WORKLOADS)
+
+
+def test_report_counts_equal_outputs():
+    rate = {"median": 2, "min": 1, "max": 3}
+    rows = [
+        {"system": "a", "repeat": 0, "generated_tokens": {"0:0": [1], "0:1": [2]}},
+        {"system": "b", "repeat": 0, "generated_tokens": {"0:0": [1], "0:1": [3]}},
+    ]
+    summary = {name: {"output_tokens_per_second": rate} for name in "ab"}
+    output = render({"summary": summary, "repeats": rows})
+    assert "2/2" in output and "1/2" in output
+
+
+def test_startup_failure_shows_the_servers_error(tmp_path):
+    log = tmp_path / "server.log"
+    config = {"model_dir": str(tmp_path / "missing")}
+    with (
+        server(config, "forkserve", log) as (url, process),
+        pytest.raises(RuntimeError, match="(?s)exited with status .*missing"),
+    ):
+        asyncio.run(wait_ready(url, process, log))

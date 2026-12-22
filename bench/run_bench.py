@@ -6,6 +6,7 @@ import json
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -19,6 +20,7 @@ from bench.environment import environment
 from bench.workloads import agent, best_of_n, chat, tree
 
 SYSTEMS = ("forkserve", "forkserve-nofork", "forkserve-noprefix")
+LOG_TAIL = 2000
 WORKLOADS = {"chat": chat.run, "agent": agent.run, "tree": tree.run, "best_of_n": best_of_n.run}
 
 
@@ -51,11 +53,12 @@ def port() -> int:
         return int(sock.getsockname()[1])
 
 
-async def wait_ready(url: str, process: subprocess.Popen[Any]) -> None:
+async def wait_ready(url: str, process: subprocess.Popen[Any], log: Path) -> None:
     async with httpx.AsyncClient(timeout=1) as client:
         for _ in range(600):
             if process.poll() is not None:
-                raise RuntimeError(f"server exited with status {process.returncode}")
+                tail = log.read_text(encoding="utf-8", errors="replace")[-LOG_TAIL:]
+                raise RuntimeError(f"server exited with status {process.returncode}:\n{tail}")
             try:
                 response = await client.get(url + "/healthz")
                 if response.status_code == 200:
@@ -76,7 +79,10 @@ async def scrape(client: Client) -> dict[str, float]:
 
 async def measure(url: str, system: str, config: dict[str, Any], repeat: int) -> dict[str, Any]:
     client = Client(
-        url, "sessions" if system == "forkserve" else "resend", config.get("model", "forkserve")
+        url,
+        "sessions" if system == "forkserve" else "resend",
+        config.get("model", "forkserve"),
+        config.get("temperature", 0.0),
     )
     try:
         before = await scrape(client)
@@ -89,7 +95,7 @@ async def measure(url: str, system: str, config: dict[str, Any], repeat: int) ->
         m = client.measurements
         computed = counters.get("forkserve_computed_prefill_tokens_total")
         cached = counters.get("forkserve_cached_prompt_tokens_total")
-        output = sum(map(len, m.outputs))
+        output = sum(map(len, m.outputs.values()))
         return {
             "system": system,
             "repeat": repeat,
@@ -111,14 +117,16 @@ async def measure(url: str, system: str, config: dict[str, Any], repeat: int) ->
             "prefill_tokens": computed,
             "counters": counters,
             "peak_referenced_blocks": after.get("forkserve_peak_referenced_blocks"),
-            "generated_tokens": m.outputs,
+            "generated_tokens": dict(sorted(m.outputs.items())),
         }
     finally:
         await client.close()
 
 
 @contextmanager
-def server(config: dict[str, Any], system: str) -> Iterator[tuple[str, subprocess.Popen[Any]]]:
+def server(
+    config: dict[str, Any], system: str, log: Path
+) -> Iterator[tuple[str, subprocess.Popen[Any]]]:
     """Stop every process this context starts, including after startup failures."""
     chosen_port = port()
     url = f"http://127.0.0.1:{chosen_port}"
@@ -136,7 +144,8 @@ def server(config: dict[str, Any], system: str) -> Iterator[tuple[str, subproces
         command += ["--model-dir", config["model_dir"]]
     if system == "forkserve-noprefix":
         command.append("--no-prefix-cache")
-    process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with log.open("wb") as errors:
+        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=errors)
     try:
         yield url, process
     finally:
@@ -169,6 +178,9 @@ def validate(config: dict[str, Any]) -> None:
         raise ValueError("concurrency must be a positive integer")
     if config["vocab_size"] < 2:
         raise ValueError("vocab_size must be at least two")
+    temperature = config.get("temperature", 0.0)
+    if type(temperature) not in (int, float) or not 0 <= temperature <= 2:
+        raise ValueError("temperature must be between 0 and 2")
     if workload == "tree":
         depth, offset = config.get("depth"), config.get("fork_offset", 0)
         if type(depth) is not int or depth < 0 or type(offset) is not int or offset < 0:
@@ -180,11 +192,12 @@ def validate(config: dict[str, Any]) -> None:
     if workload == "agent":
         if type(config.get("tool_tokens")) is not int or config["tool_tokens"] < 0:
             raise ValueError("tool_tokens must be a nonnegative integer")
-        if (
-            not isinstance(config.get("tool_wait", 0), (int, float))
-            or config.get("tool_wait", 0) < 0
-        ):
-            raise ValueError("tool_wait must be nonnegative")
+        wait = config.get("tool_wait", 0)
+        pair = wait if isinstance(wait, list) else [wait, wait]
+        if len(pair) != 2 or any(type(value) not in (int, float) for value in pair):
+            raise ValueError("tool_wait must be a number or a [low, high] pair")
+        if not 0 <= pair[0] <= pair[1]:
+            raise ValueError("tool_wait must be nonnegative and ordered")
     if config.get("agents", 1) > 64 or config.get("samples", 1) > 64:
         raise ValueError("fork count exceeds server limit")
 
@@ -200,13 +213,17 @@ async def run(
         raise ValueError("--system is required with --base-url")
     repeats = []
     with ExitStack() as stack:
+        # Windows may hold a stopped server's log open for a moment, which must not fail the run.
+        folder = tempfile.TemporaryDirectory(prefix="forkserve-bench-", ignore_cleanup_errors=True)
+        logs = Path(stack.enter_context(folder))
         urls = {}
         for name in systems:
             if base_url:
                 urls[name] = base_url
             else:
-                url, process = stack.enter_context(server(config, name))
-                await wait_ready(url, process)
+                log = logs / f"{name}.log"
+                url, process = stack.enter_context(server(config, name, log))
+                await wait_ready(url, process, log)
                 urls[name] = url
         for repeat in range(config.get("repeats", 3)):
             order = systems[repeat % len(systems) :] + systems[: repeat % len(systems)]

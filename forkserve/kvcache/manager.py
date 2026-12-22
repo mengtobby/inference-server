@@ -70,9 +70,9 @@ class KVCacheManager:
         if node is not None:
             self.tree.set_cached(node, False)
 
-    def _drop(self, block: int, cold: bool = False) -> None:
+    def _drop(self, block: int) -> None:
         node = self.tree.node_for_block(block)
-        if node is not None and not cold:
+        if node is not None:
             self.tree.touch(node, self.clock())
         if self.allocator.decref(block):
             return
@@ -81,8 +81,6 @@ class KVCacheManager:
         if node is None:
             self.allocator.release(block)
         else:
-            if cold:
-                node.last_access = -math.inf
             self.tree.set_cached(node, True)
 
     def _register(self, seq: Sequence) -> None:
@@ -155,6 +153,20 @@ class KVCacheManager:
             return None
         return parent, tuple(seq.tokens[seq.num_computed : end])
 
+    def _blocks_needed(self, seq: Sequence, num_new_tokens: int) -> tuple[int, bool]:
+        """New blocks required, and whether one of them is a copy of a protected tail."""
+        if seq.is_replay or num_new_tokens == 0:
+            return 0, False
+        partial = seq.num_computed % self.block_size != 0
+        cow = partial and not self.is_writable(seq.block_table[-1])
+        target = (seq.num_computed + num_new_tokens + self.block_size - 1) // self.block_size
+        return target - len(seq.block_table) + int(cow), cow
+
+    def shortage(self, seq: Sequence, num_new_tokens: int) -> int:
+        """How many more blocks someone must give up before reserve can succeed (0 if none)."""
+        need, _ = self._blocks_needed(seq, num_new_tokens)
+        return max(0, need - self.num_free_blocks() - self.num_evictable_blocks())
+
     def reserve(self, seq: Sequence, num_new_tokens: int) -> bool:
         """Reserve every required block atomically, copying a protected tail."""
         if num_new_tokens < 0 or (
@@ -163,12 +175,11 @@ class KVCacheManager:
             raise ValueError("invalid token count")
         if seq.is_replay or num_new_tokens == 0:
             return True
-        offset = seq.num_computed % self.block_size
-        cow = bool(offset and not self.is_writable(seq.block_table[-1]))
-        target = (seq.num_computed + num_new_tokens + self.block_size - 1) // self.block_size
-        need = target - len(seq.block_table) + int(cow)
+        need, cow = self._blocks_needed(seq, num_new_tokens)
         if need > self.num_free_blocks() + self.num_evictable_blocks():
             return False
+        offset = seq.num_computed % self.block_size
+        target = len(seq.block_table) + need - int(cow)
         while self.num_free_blocks() < need:
             block = self.tree.evict()
             self.allocator.release(block)
@@ -288,13 +299,28 @@ class KVCacheManager:
         seq.block_table = seq.block_table[:count]
         self._register(seq)
 
-    def release(self, seq: Sequence, cold: bool = False) -> None:
-        """Release every claim; cold newly cached blocks are evicted first."""
+    def release(self, seq: Sequence) -> None:
+        """Drop every claim. Full blocks stay cached for reuse until something evicts them."""
         for block in seq.block_table:
-            self._drop(block, cold)
+            self._drop(block)
         seq.block_table = []
         seq.num_computed = 0
         self._register(seq)
+
+    def mark_cold(self, tokens: list[int], keep: int = 0) -> None:
+        """Make the unused end of this path the first to be evicted. Call after release.
+
+        Walks back from the deepest cached block. It stops at a block that is in use, that another
+        path continues from, or that holds any of the first `keep` tokens. A later match makes a
+        cold block normal again.
+        """
+        nodes = self._walk(tokens, self.tree.root, 0)
+        first = (keep + self.block_size - 1) // self.block_size
+        for node in reversed(nodes[first:]):
+            warm_child = any(c.last_access != -math.inf for c in node.children.values())
+            if not self.tree.is_cached(node.block) or warm_child:
+                return
+            self.tree.touch(node, -math.inf)
 
     def num_reclaimable_by_release(self, seq: Sequence) -> int:
         """Count blocks whose final claim belongs to this sequence."""

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -17,6 +18,7 @@ from forkserve.engine.types import ErrorEvent, FinishedEvent, TokenEvent
 from forkserve.model.tokenizer import format_chat
 
 router = APIRouter()
+_LOG = logging.getLogger(__name__)
 
 
 def usage(prompt: int, output: int, cached: int) -> dict[str, Any]:
@@ -31,7 +33,18 @@ def usage(prompt: int, output: int, cached: int) -> dict[str, Any]:
 
 def sse(value: object) -> str:
     """Encode one server-sent event."""
-    return "data: " + json.dumps(value, ensure_ascii=False) + "\n\n"
+    # Plain ASCII: some clients treat characters like U+2028 as the end of the line.
+    return "data: " + json.dumps(value) + "\n\n"
+
+
+class EngineFailedError(Exception):
+    """The engine dropped this request because of an internal failure."""
+
+
+def sse_failure() -> str:
+    """The last event of a stream that broke. The 200 status is already sent by then."""
+    _LOG.error("a streaming request failed inside the engine")
+    return sse({"error": {"message": "Internal server error", "type": "server_error"}})
 
 
 async def events(
@@ -45,7 +58,7 @@ async def events(
     while len(done) < count:
         event = await bridge.next(request, monitor_disconnect=not body.stream)
         if isinstance(event, ErrorEvent):
-            raise RuntimeError("engine request failed")
+            raise EngineFailedError("engine request failed")
         if isinstance(event, (TokenEvent, FinishedEvent)):
             index = event.index
             if index in done:
@@ -150,6 +163,10 @@ async def generate(
                     "usage": usage(len(prompt), sum(map(len, ids)), cached),
                 }
             )
+    except EngineFailedError:
+        if not body.stream:
+            raise
+        yield sse_failure()
     finally:
         await asyncio.shield(bridge.cancel())
 

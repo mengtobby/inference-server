@@ -1,0 +1,1 @@
+{"workload":"chat","vocab_size":151936,"prefix_length":512,"requests":6,"concurrency":4,"output_tokens":8,"seed":7,"repeats":3,"dtype":"float32"}

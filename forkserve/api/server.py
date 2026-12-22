@@ -47,7 +47,11 @@ def register_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
-        return error_response(400, "Invalid request parameters")
+        problems = "; ".join(
+            f"{'.'.join(str(part) for part in error['loc'][1:]) or 'body'}: {error['msg']}"
+            for error in exc.errors()[:3]
+        )
+        return error_response(400, f"Invalid request. {problems}")
 
     @app.exception_handler(ForkserveError)
     async def engine_error(request: Request, exc: ForkserveError) -> JSONResponse:
