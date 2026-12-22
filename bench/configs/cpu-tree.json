@@ -1,1 +1,1 @@
-{"workload":"tree","vocab_size":151936,"prefix_length":512,"branching":3,"depth":3,"keep":2,"trees":2,"fork_offset":0,"output_tokens":8,"seed":7,"repeats":3,"dtype":"float32"}
+{"workload":"tree","vocab_size":151936,"prefix_length":512,"branching":3,"depth":3,"keep":2,"trees":2,"fork_offset":0,"output_tokens":8,"seed":7,"repeats":5,"dtype":"float32"}

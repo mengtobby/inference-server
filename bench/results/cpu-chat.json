@@ -1,0 +1,1038 @@
+{
+  "config": {
+    "workload": "chat",
+    "vocab_size": 151936,
+    "prefix_length": 512,
+    "requests": 6,
+    "concurrency": 4,
+    "output_tokens": 8,
+    "seed": 7,
+    "repeats": 3,
+    "dtype": "float32"
+  },
+  "environment": {
+    "cpu": "Intel64 Family 6 Model 189 Stepping 1, GenuineIntel",
+    "cores": 8,
+    "os": "Windows 11",
+    "python": "3.12.16",
+    "torch": "2.15.0+cpu",
+    "dtype": "float32",
+    "git_sha": "05e5f8b0ec0c3edc8b9f1300a7767838c54fcd50",
+    "dirty": true
+  },
+  "repeats": [
+    {
+      "system": "forkserve",
+      "repeat": 0,
+      "seed": 7,
+      "wall_seconds": 29.681623599957675,
+      "nodes": 6,
+      "output_tokens": 48,
+      "output_tokens_per_second": 1.6171622094172924,
+      "tree_nodes_per_minute": null,
+      "ttft_p50": 19.520774150034413,
+      "ttft_p99": 19.6976292000385,
+      "itl_p50": 0.2684888999792747,
+      "itl_p99": 0.581995798011776,
+      "cached_tokens": 3072.0,
+      "cache_hit_rate": 0.0,
+      "prompt_tokens": 3072,
+      "prefill_tokens": 3072.0,
+      "counters": {
+        "forkserve_steps_total": 22.0,
+        "forkserve_computed_prefill_tokens_total": 3072.0,
+        "forkserve_prompt_tokens_total": 6144.0,
+        "forkserve_cached_prompt_tokens_total": 3072.0,
+        "forkserve_output_tokens_total": 48.0,
+        "forkserve_cow_copies_total": 0.0,
+        "forkserve_evictions_total": 0.0,
+        "forkserve_preemptions_total": 0.0,
+        "forkserve_parks_total": 0.0,
+        "forkserve_dedupes_total": 0.0,
+        "forkserve_follower_skips_total": 0.0,
+        "forkserve_forks_total": 0.0
+      },
+      "peak_referenced_blocks": 132.0,
+      "generated_tokens": {
+        "0:0": [
+          11,
+          220,
+          17,
+          15,
+          17,
+          18,
+          11,
+          220
+        ],
+        "1:0": [
+          7,
+          5805,
+          6949,
+          125536,
+          8,
+          220,
+          16,
+          24
+        ],
+        "2:0": [
+          198,
+          8,
+          2587,
+          220,
+          16,
+          24,
+          24,
+          24
+        ],
+        "3:0": [
+          2076,
+          271,
+          14,
+          144936,
+          74,
+          98538,
+          76,
+          98538
+        ],
+        "4:0": [
+          220,
+          220,
+          16,
+          13,
+          220,
+          17,
+          13,
+          220
+        ],
+        "5:0": [
+          1,
+          18411,
+          5140,
+          117,
+          254,
+          125548,
+          57801,
+          5140
+        ]
+      }
+    },
+    {
+      "system": "forkserve-nofork",
+      "repeat": 0,
+      "seed": 7,
+      "wall_seconds": 20.83695439994335,
+      "nodes": 6,
+      "output_tokens": 48,
+      "output_tokens_per_second": 2.3035996085939745,
+      "tree_nodes_per_minute": null,
+      "ttft_p50": 9.505445649963804,
+      "ttft_p99": 13.255941214971244,
+      "itl_p50": 0.23683050001272932,
+      "itl_p99": 5.382998865022109,
+      "cached_tokens": 0.0,
+      "cache_hit_rate": 0.0,
+      "prompt_tokens": 3072,
+      "prefill_tokens": 3072.0,
+      "counters": {
+        "forkserve_steps_total": 19.0,
+        "forkserve_computed_prefill_tokens_total": 3072.0,
+        "forkserve_prompt_tokens_total": 3072.0,
+        "forkserve_cached_prompt_tokens_total": 0.0,
+        "forkserve_output_tokens_total": 48.0,
+        "forkserve_cow_copies_total": 0.0,
+        "forkserve_evictions_total": 0.0,
+        "forkserve_preemptions_total": 0.0,
+        "forkserve_parks_total": 0.0,
+        "forkserve_dedupes_total": 0.0,
+        "forkserve_follower_skips_total": 0.0,
+        "forkserve_forks_total": 0.0
+      },
+      "peak_referenced_blocks": 132.0,
+      "generated_tokens": {
+        "0:0": [
+          11,
+          220,
+          17,
+          15,
+          17,
+          18,
+          11,
+          220
+        ],
+        "1:0": [
+          7,
+          5805,
+          6949,
+          125536,
+          8,
+          220,
+          16,
+          24
+        ],
+        "2:0": [
+          198,
+          8,
+          2587,
+          220,
+          16,
+          24,
+          24,
+          24
+        ],
+        "3:0": [
+          2076,
+          271,
+          14,
+          144936,
+          74,
+          98538,
+          76,
+          98538
+        ],
+        "4:0": [
+          220,
+          220,
+          16,
+          13,
+          220,
+          17,
+          13,
+          220
+        ],
+        "5:0": [
+          1,
+          18411,
+          5140,
+          117,
+          254,
+          125548,
+          57801,
+          5140
+        ]
+      }
+    },
+    {
+      "system": "forkserve-noprefix",
+      "repeat": 0,
+      "seed": 7,
+      "wall_seconds": 25.269304600078613,
+      "nodes": 6,
+      "output_tokens": 48,
+      "output_tokens_per_second": 1.8995378289852374,
+      "tree_nodes_per_minute": null,
+      "ttft_p50": 8.742618750024121,
+      "ttft_p99": 11.601722884969785,
+      "itl_p50": 0.46178160002455115,
+      "itl_p99": 5.247221280996467,
+      "cached_tokens": 0.0,
+      "cache_hit_rate": 0.0,
+      "prompt_tokens": 3072,
+      "prefill_tokens": 3072.0,
+      "counters": {
+        "forkserve_steps_total": 18.0,
+        "forkserve_computed_prefill_tokens_total": 3072.0,
+        "forkserve_prompt_tokens_total": 3072.0,
+        "forkserve_cached_prompt_tokens_total": 0.0,
+        "forkserve_output_tokens_total": 48.0,
+        "forkserve_cow_copies_total": 0.0,
+        "forkserve_evictions_total": 0.0,
+        "forkserve_preemptions_total": 0.0,
+        "forkserve_parks_total": 0.0,
+        "forkserve_dedupes_total": 0.0,
+        "forkserve_follower_skips_total": 0.0,
+        "forkserve_forks_total": 0.0
+      },
+      "peak_referenced_blocks": 132.0,
+      "generated_tokens": {
+        "0:0": [
+          11,
+          220,
+          17,
+          15,
+          17,
+          18,
+          11,
+          220
+        ],
+        "1:0": [
+          7,
+          5805,
+          6949,
+          125536,
+          8,
+          220,
+          16,
+          24
+        ],
+        "2:0": [
+          198,
+          8,
+          2587,
+          220,
+          16,
+          24,
+          24,
+          24
+        ],
+        "3:0": [
+          2076,
+          271,
+          14,
+          144936,
+          74,
+          98538,
+          76,
+          98538
+        ],
+        "4:0": [
+          220,
+          220,
+          16,
+          13,
+          220,
+          17,
+          13,
+          220
+        ],
+        "5:0": [
+          1,
+          18411,
+          5140,
+          117,
+          254,
+          125548,
+          57801,
+          5140
+        ]
+      }
+    },
+    {
+      "system": "forkserve-nofork",
+      "repeat": 1,
+      "seed": 8,
+      "wall_seconds": 15.522872700006701,
+      "nodes": 6,
+      "output_tokens": 48,
+      "output_tokens_per_second": 3.092211147230453,
+      "tree_nodes_per_minute": null,
+      "ttft_p50": 6.524887949926779,
+      "ttft_p99": 8.716409245028625,
+      "itl_p50": 0.19937575003132224,
+      "itl_p99": 4.467077066971701,
+      "cached_tokens": 0.0,
+      "cache_hit_rate": 0.0,
+      "prompt_tokens": 3072,
+      "prefill_tokens": 3072.0,
+      "counters": {
+        "forkserve_steps_total": 18.0,
+        "forkserve_computed_prefill_tokens_total": 3072.0,
+        "forkserve_prompt_tokens_total": 3072.0,
+        "forkserve_cached_prompt_tokens_total": 0.0,
+        "forkserve_output_tokens_total": 48.0,
+        "forkserve_cow_copies_total": 0.0,
+        "forkserve_evictions_total": 0.0,
+        "forkserve_preemptions_total": 0.0,
+        "forkserve_parks_total": 0.0,
+        "forkserve_dedupes_total": 0.0,
+        "forkserve_follower_skips_total": 0.0,
+        "forkserve_forks_total": 0.0
+      },
+      "peak_referenced_blocks": 132.0,
+      "generated_tokens": {
+        "0:0": [
+          5653,
+          5653,
+          5653,
+          5653,
+          5653,
+          5653,
+          5653,
+          5653
+        ],
+        "1:0": [
+          8,
+          16560,
+          5140,
+          117,
+          249,
+          17877,
+          5140,
+          117
+        ],
+        "2:0": [
+          287,
+          198,
+          220,
+          220,
+          16,
+          13,
+          220,
+          17
+        ],
+        "3:0": [
+          1750,
+          12,
+          16,
+          15,
+          15,
+          15,
+          15,
+          15
+        ],
+        "4:0": [
+          35,
+          44192,
+          315,
+          279,
+          220,
+          16,
+          24,
+          24
+        ],
+        "5:0": [
+          271,
+          220,
+          7288,
+          220,
+          16,
+          13,
+          220,
+          16
+        ]
+      }
+    },
+    {
+      "system": "forkserve-noprefix",
+      "repeat": 1,
+      "seed": 8,
+      "wall_seconds": 15.438074100064114,
+      "nodes": 6,
+      "output_tokens": 48,
+      "output_tokens_per_second": 3.1091961140282813,
+      "tree_nodes_per_minute": null,
+      "ttft_p50": 6.301605449989438,
+      "ttft_p99": 8.29853763502324,
+      "itl_p50": 0.21592454996425658,
+      "itl_p99": 4.428943200956578,
+      "cached_tokens": 0.0,
+      "cache_hit_rate": 0.0,
+      "prompt_tokens": 3072,
+      "prefill_tokens": 3072.0,
+      "counters": {
+        "forkserve_steps_total": 18.0,
+        "forkserve_computed_prefill_tokens_total": 3072.0,
+        "forkserve_prompt_tokens_total": 3072.0,
+        "forkserve_cached_prompt_tokens_total": 0.0,
+        "forkserve_output_tokens_total": 48.0,
+        "forkserve_cow_copies_total": 0.0,
+        "forkserve_evictions_total": 0.0,
+        "forkserve_preemptions_total": 0.0,
+        "forkserve_parks_total": 0.0,
+        "forkserve_dedupes_total": 0.0,
+        "forkserve_follower_skips_total": 0.0,
+        "forkserve_forks_total": 0.0
+      },
+      "peak_referenced_blocks": 132.0,
+      "generated_tokens": {
+        "0:0": [
+          5653,
+          5653,
+          5653,
+          5653,
+          5653,
+          5653,
+          5653,
+          5653
+        ],
+        "1:0": [
+          8,
+          16560,
+          5140,
+          117,
+          249,
+          17877,
+          5140,
+          117
+        ],
+        "2:0": [
+          287,
+          198,
+          220,
+          220,
+          16,
+          13,
+          220,
+          17
+        ],
+        "3:0": [
+          1750,
+          12,
+          16,
+          15,
+          15,
+          15,
+          15,
+          15
+        ],
+        "4:0": [
+          35,
+          44192,
+          315,
+          279,
+          220,
+          16,
+          24,
+          24
+        ],
+        "5:0": [
+          271,
+          220,
+          7288,
+          220,
+          16,
+          13,
+          220,
+          16
+        ]
+      }
+    },
+    {
+      "system": "forkserve",
+      "repeat": 1,
+      "seed": 8,
+      "wall_seconds": 24.157132699969225,
+      "nodes": 6,
+      "output_tokens": 48,
+      "output_tokens_per_second": 1.9869907822322452,
+      "tree_nodes_per_minute": null,
+      "ttft_p50": 14.133984750020318,
+      "ttft_p99": 14.27172867495683,
+      "itl_p50": 0.24870305001968518,
+      "itl_p99": 0.3267448810127098,
+      "cached_tokens": 3072.0,
+      "cache_hit_rate": 0.0,
+      "prompt_tokens": 3072,
+      "prefill_tokens": 3072.0,
+      "counters": {
+        "forkserve_steps_total": 22.0,
+        "forkserve_computed_prefill_tokens_total": 3072.0,
+        "forkserve_prompt_tokens_total": 6144.0,
+        "forkserve_cached_prompt_tokens_total": 3072.0,
+        "forkserve_output_tokens_total": 48.0,
+        "forkserve_cow_copies_total": 0.0,
+        "forkserve_evictions_total": 0.0,
+        "forkserve_preemptions_total": 0.0,
+        "forkserve_parks_total": 0.0,
+        "forkserve_dedupes_total": 0.0,
+        "forkserve_follower_skips_total": 0.0,
+        "forkserve_forks_total": 0.0
+      },
+      "peak_referenced_blocks": 132.0,
+      "generated_tokens": {
+        "0:0": [
+          5653,
+          5653,
+          5653,
+          5653,
+          5653,
+          5653,
+          5653,
+          5653
+        ],
+        "1:0": [
+          8,
+          16560,
+          5140,
+          117,
+          249,
+          17877,
+          5140,
+          117
+        ],
+        "2:0": [
+          287,
+          198,
+          220,
+          220,
+          16,
+          13,
+          220,
+          17
+        ],
+        "3:0": [
+          1750,
+          12,
+          16,
+          15,
+          15,
+          15,
+          15,
+          15
+        ],
+        "4:0": [
+          35,
+          44192,
+          315,
+          279,
+          220,
+          16,
+          24,
+          24
+        ],
+        "5:0": [
+          271,
+          220,
+          7288,
+          220,
+          16,
+          13,
+          220,
+          16
+        ]
+      }
+    },
+    {
+      "system": "forkserve-noprefix",
+      "repeat": 2,
+      "seed": 9,
+      "wall_seconds": 17.596939300070517,
+      "nodes": 6,
+      "output_tokens": 48,
+      "output_tokens_per_second": 2.7277470917801967,
+      "tree_nodes_per_minute": null,
+      "ttft_p50": 7.45825149997836,
+      "ttft_p99": 10.811196475103497,
+      "itl_p50": 0.216162400029134,
+      "itl_p99": 5.558437061066527,
+      "cached_tokens": 0.0,
+      "cache_hit_rate": 0.0,
+      "prompt_tokens": 3072,
+      "prefill_tokens": 3072.0,
+      "counters": {
+        "forkserve_steps_total": 18.0,
+        "forkserve_computed_prefill_tokens_total": 3072.0,
+        "forkserve_prompt_tokens_total": 3072.0,
+        "forkserve_cached_prompt_tokens_total": 0.0,
+        "forkserve_output_tokens_total": 48.0,
+        "forkserve_cow_copies_total": 0.0,
+        "forkserve_evictions_total": 0.0,
+        "forkserve_preemptions_total": 0.0,
+        "forkserve_parks_total": 0.0,
+        "forkserve_dedupes_total": 0.0,
+        "forkserve_follower_skips_total": 0.0,
+        "forkserve_forks_total": 0.0
+      },
+      "peak_referenced_blocks": 132.0,
+      "generated_tokens": {
+        "0:0": [
+          15767,
+          82,
+          18723,
+          23573,
+          5140,
+          254,
+          230,
+          12802
+        ],
+        "1:0": [
+          198,
+          220,
+          366,
+          220,
+          16,
+          15,
+          15,
+          15
+        ],
+        "2:0": [
+          8,
+          8620,
+          112,
+          239,
+          30331,
+          68,
+          220,
+          17
+        ],
+        "3:0": [
+          13,
+          220,
+          16,
+          24,
+          24,
+          24,
+          126216,
+          220
+        ],
+        "4:0": [
+          34,
+          220,
+          4552,
+          2108,
+          3780,
+          220,
+          4552,
+          2108
+        ],
+        "5:0": [
+          11,
+          8620,
+          250,
+          110,
+          68,
+          27480,
+          12802,
+          5140
+        ]
+      }
+    },
+    {
+      "system": "forkserve",
+      "repeat": 2,
+      "seed": 9,
+      "wall_seconds": 15.4792843000032,
+      "nodes": 6,
+      "output_tokens": 48,
+      "output_tokens_per_second": 3.10091856120183,
+      "tree_nodes_per_minute": null,
+      "ttft_p50": 8.406374900019728,
+      "ttft_p99": 8.513896365027176,
+      "itl_p50": 0.2028038499993272,
+      "itl_p99": 0.22332038199761883,
+      "cached_tokens": 3072.0,
+      "cache_hit_rate": 0.0,
+      "prompt_tokens": 3072,
+      "prefill_tokens": 3072.0,
+      "counters": {
+        "forkserve_steps_total": 22.0,
+        "forkserve_computed_prefill_tokens_total": 3072.0,
+        "forkserve_prompt_tokens_total": 6144.0,
+        "forkserve_cached_prompt_tokens_total": 3072.0,
+        "forkserve_output_tokens_total": 48.0,
+        "forkserve_cow_copies_total": 0.0,
+        "forkserve_evictions_total": 0.0,
+        "forkserve_preemptions_total": 0.0,
+        "forkserve_parks_total": 0.0,
+        "forkserve_dedupes_total": 0.0,
+        "forkserve_follower_skips_total": 0.0,
+        "forkserve_forks_total": 0.0
+      },
+      "peak_referenced_blocks": 132.0,
+      "generated_tokens": {
+        "0:0": [
+          15767,
+          82,
+          18723,
+          23573,
+          5140,
+          254,
+          230,
+          12802
+        ],
+        "1:0": [
+          198,
+          220,
+          366,
+          220,
+          16,
+          15,
+          15,
+          15
+        ],
+        "2:0": [
+          8,
+          8620,
+          112,
+          239,
+          30331,
+          68,
+          220,
+          17
+        ],
+        "3:0": [
+          13,
+          220,
+          16,
+          24,
+          24,
+          24,
+          126216,
+          220
+        ],
+        "4:0": [
+          34,
+          220,
+          4552,
+          2108,
+          3780,
+          220,
+          4552,
+          2108
+        ],
+        "5:0": [
+          11,
+          8620,
+          250,
+          110,
+          68,
+          27480,
+          12802,
+          5140
+        ]
+      }
+    },
+    {
+      "system": "forkserve-nofork",
+      "repeat": 2,
+      "seed": 9,
+      "wall_seconds": 20.165278899949044,
+      "nodes": 6,
+      "output_tokens": 48,
+      "output_tokens_per_second": 2.3803290913135493,
+      "tree_nodes_per_minute": null,
+      "ttft_p50": 8.625122049998026,
+      "ttft_p99": 12.503730979992543,
+      "itl_p50": 0.21967314998619258,
+      "itl_p99": 5.6245010679599545,
+      "cached_tokens": 0.0,
+      "cache_hit_rate": 0.0,
+      "prompt_tokens": 3072,
+      "prefill_tokens": 3072.0,
+      "counters": {
+        "forkserve_steps_total": 18.0,
+        "forkserve_computed_prefill_tokens_total": 3072.0,
+        "forkserve_prompt_tokens_total": 3072.0,
+        "forkserve_cached_prompt_tokens_total": 0.0,
+        "forkserve_output_tokens_total": 48.0,
+        "forkserve_cow_copies_total": 0.0,
+        "forkserve_evictions_total": 0.0,
+        "forkserve_preemptions_total": 0.0,
+        "forkserve_parks_total": 0.0,
+        "forkserve_dedupes_total": 0.0,
+        "forkserve_follower_skips_total": 0.0,
+        "forkserve_forks_total": 0.0
+      },
+      "peak_referenced_blocks": 132.0,
+      "generated_tokens": {
+        "0:0": [
+          15767,
+          82,
+          18723,
+          23573,
+          5140,
+          254,
+          230,
+          12802
+        ],
+        "1:0": [
+          198,
+          220,
+          366,
+          220,
+          16,
+          15,
+          15,
+          15
+        ],
+        "2:0": [
+          8,
+          8620,
+          112,
+          239,
+          30331,
+          68,
+          220,
+          17
+        ],
+        "3:0": [
+          13,
+          220,
+          16,
+          24,
+          24,
+          24,
+          126216,
+          220
+        ],
+        "4:0": [
+          34,
+          220,
+          4552,
+          2108,
+          3780,
+          220,
+          4552,
+          2108
+        ],
+        "5:0": [
+          11,
+          8620,
+          250,
+          110,
+          68,
+          27480,
+          12802,
+          5140
+        ]
+      }
+    }
+  ],
+  "summary": {
+    "forkserve": {
+      "wall_seconds": {
+        "median": 24.157132699969225,
+        "min": 15.4792843000032,
+        "max": 29.681623599957675
+      },
+      "output_tokens_per_second": {
+        "median": 1.9869907822322452,
+        "min": 1.6171622094172924,
+        "max": 3.10091856120183
+      },
+      "prefill_tokens": {
+        "median": 3072.0,
+        "min": 3072.0,
+        "max": 3072.0
+      },
+      "cache_hit_rate": {
+        "median": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "output_tokens": {
+        "median": 48.0,
+        "min": 48,
+        "max": 48
+      },
+      "ttft_p50": {
+        "median": 14.133984750020318,
+        "min": 8.406374900019728,
+        "max": 19.520774150034413
+      },
+      "ttft_p99": {
+        "median": 14.27172867495683,
+        "min": 8.513896365027176,
+        "max": 19.6976292000385
+      },
+      "itl_p50": {
+        "median": 0.24870305001968518,
+        "min": 0.2028038499993272,
+        "max": 0.2684888999792747
+      },
+      "itl_p99": {
+        "median": 0.3267448810127098,
+        "min": 0.22332038199761883,
+        "max": 0.581995798011776
+      },
+      "peak_referenced_blocks": {
+        "median": 132.0,
+        "min": 132.0,
+        "max": 132.0
+      }
+    },
+    "forkserve-nofork": {
+      "wall_seconds": {
+        "median": 20.165278899949044,
+        "min": 15.522872700006701,
+        "max": 20.83695439994335
+      },
+      "output_tokens_per_second": {
+        "median": 2.3803290913135493,
+        "min": 2.3035996085939745,
+        "max": 3.092211147230453
+      },
+      "prefill_tokens": {
+        "median": 3072.0,
+        "min": 3072.0,
+        "max": 3072.0
+      },
+      "cache_hit_rate": {
+        "median": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "output_tokens": {
+        "median": 48.0,
+        "min": 48,
+        "max": 48
+      },
+      "ttft_p50": {
+        "median": 8.625122049998026,
+        "min": 6.524887949926779,
+        "max": 9.505445649963804
+      },
+      "ttft_p99": {
+        "median": 12.503730979992543,
+        "min": 8.716409245028625,
+        "max": 13.255941214971244
+      },
+      "itl_p50": {
+        "median": 0.21967314998619258,
+        "min": 0.19937575003132224,
+        "max": 0.23683050001272932
+      },
+      "itl_p99": {
+        "median": 5.382998865022109,
+        "min": 4.467077066971701,
+        "max": 5.6245010679599545
+      },
+      "peak_referenced_blocks": {
+        "median": 132.0,
+        "min": 132.0,
+        "max": 132.0
+      }
+    },
+    "forkserve-noprefix": {
+      "wall_seconds": {
+        "median": 17.596939300070517,
+        "min": 15.438074100064114,
+        "max": 25.269304600078613
+      },
+      "output_tokens_per_second": {
+        "median": 2.7277470917801967,
+        "min": 1.8995378289852374,
+        "max": 3.1091961140282813
+      },
+      "prefill_tokens": {
+        "median": 3072.0,
+        "min": 3072.0,
+        "max": 3072.0
+      },
+      "cache_hit_rate": {
+        "median": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "output_tokens": {
+        "median": 48.0,
+        "min": 48,
+        "max": 48
+      },
+      "ttft_p50": {
+        "median": 7.45825149997836,
+        "min": 6.301605449989438,
+        "max": 8.742618750024121
+      },
+      "ttft_p99": {
+        "median": 10.811196475103497,
+        "min": 8.29853763502324,
+        "max": 11.601722884969785
+      },
+      "itl_p50": {
+        "median": 0.216162400029134,
+        "min": 0.21592454996425658,
+        "max": 0.46178160002455115
+      },
+      "itl_p99": {
+        "median": 5.247221280996467,
+        "min": 4.428943200956578,
+        "max": 5.558437061066527
+      },
+      "peak_referenced_blocks": {
+        "median": 132.0,
+        "min": 132.0,
+        "max": 132.0
+      }
+    }
+  }
+}
