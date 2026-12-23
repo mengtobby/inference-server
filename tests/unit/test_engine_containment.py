@@ -151,6 +151,7 @@ def test_broken_stored_memory_is_dropped_only_where_it_is_used(model):
     assert errors_of(events) == {failed}
     assert engine.kv.peek_prefix(shared) == 0, "the broken prompt can no longer be matched"
     assert engine.session_info(broken).blocks == 0, "its session computes it again"
+    assert engine.stats().parks == 1, "losing its blocks counts as being parked"
     assert engine._sessions[untouched].seq.block_table == keep, "unrelated memory is kept"
     assert torch.isfinite(engine.runner.kv_cache).all()
 
@@ -172,7 +173,9 @@ def test_a_failed_session_turn_leaves_the_session_usable(model, monkeypatch):
     drain(engine)
     break_keys(model, engine, monkeypatch)
     failed = engine.generate(session, [BAD], SamplingParams(max_tokens=3))
+    steps = engine.stats().steps
     assert errors_of(engine.step()) == {failed}
+    assert engine.stats().steps == steps + 1, "a step in which every row failed still counts"
     assert engine.session_tokens(session) == start + [BAD], "appended tokens stay"
     engine.truncate(session, len(start))
     turn = engine.generate(session, [5, 6], SamplingParams(max_tokens=3))
@@ -258,3 +261,45 @@ def test_failed_requests_get_their_error_even_if_cleanup_fails(model, monkeypatc
     failed = engine.submit(prompt(0, 8) + [3], SamplingParams(max_tokens=2))
     events = drain(engine)
     assert [e.request_id for e in events if isinstance(e, ErrorEvent)] == [failed]
+
+
+def test_finding_a_broken_block_in_a_long_sequence_is_fast():
+    """The safeguard runs only after a failure, but it must not stall every other request.
+
+    Uses the cache layout of Qwen2.5-0.5B: 24 layers, 16-token blocks, 2 KV heads of 64.
+    """
+    import time
+    from types import SimpleNamespace
+
+    from forkserve.engine.containment import Containment
+    from forkserve.engine.sequence import Sequence
+
+    cache = torch.zeros(24, 260, 2, 16, 2, 64)
+    engine = SimpleNamespace(
+        runner=SimpleNamespace(kv_cache=cache, last_copies=[]),
+        kv=SimpleNamespace(block_size=16),
+    )
+    seq = Sequence("long", list(range(4100)), 4100, list(range(257)), SamplingParams())
+    cache[3, 100, 1, 7] = math.nan
+    cache[0, 256, 0, 1] = math.inf  # in the partial last block
+    start = time.perf_counter()
+    assert Containment._broken_blocks(engine, [seq]) == {100, 256}
+    assert time.perf_counter() - start < 0.5, "checking one block at a time takes seconds"
+
+
+def test_large_finite_values_are_not_mistaken_for_broken_ones():
+    """The fast check sums each block; a sum can overflow even when every value is finite."""
+    from types import SimpleNamespace
+
+    from forkserve.engine.containment import Containment
+    from forkserve.engine.sequence import Sequence
+
+    cache = torch.zeros(2, 4, 2, 16, 1, 4)
+    cache[0, 1, 0, :2] = 3e38  # finite, but their sum is +inf in float32
+    cache[1, 2, 0, 9] = math.nan  # in a slot of the last block that is not stored yet
+    engine = SimpleNamespace(
+        runner=SimpleNamespace(kv_cache=cache, last_copies=[]),
+        kv=SimpleNamespace(block_size=16),
+    )
+    seq = Sequence("big", list(range(41)), 40, [0, 1, 2], SamplingParams())
+    assert Containment._broken_blocks(engine, [seq]) == set()

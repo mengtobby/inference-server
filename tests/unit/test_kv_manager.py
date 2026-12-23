@@ -100,9 +100,8 @@ def test_release_and_fork_refresh_recency_and_cold_first() -> None:
     manager.release(child)
     c = make_computed(manager, "c", [3])
     c_block = c.block_table[0]
-    tokens = c.tokens.copy()
     manager.release(c)
-    manager.mark_cold(tokens, "c")
+    manager.mark_cold("c")
     assert manager.tree.evict() == c_block
     assert manager.tree.evict() == b_block
     assert manager.tree.evict() == a_block
@@ -142,7 +141,7 @@ def test_mark_cold_marks_only_blocks_the_sequence_made_alone() -> None:
     manager = KVCacheManager(8, 2)
     seq = make_computed(manager, "a", [1, 2, 3, 4, 5, 6])
     manager.release(seq)
-    manager.mark_cold(seq.tokens, "a")
+    manager.mark_cold("a")
     assert cold_tokens(manager) == {(1, 2), (3, 4), (5, 6)}
     manager.check_invariants()
 
@@ -157,7 +156,7 @@ def test_a_prompt_cached_by_others_never_goes_cold() -> None:
     session.num_computed = 6
     manager.commit_full_blocks(session)
     manager.release(session)
-    manager.mark_cold(session.tokens, "s")
+    manager.mark_cold("s")
     assert cold_tokens(manager) == {(5, 6)}
     manager.check_invariants()
 
@@ -173,7 +172,7 @@ def test_a_sibling_with_identical_tokens_keeps_its_blocks_warm() -> None:
         manager.commit_full_blocks(child)
     for seq in (parent, *children):
         manager.release(seq)  # all parked
-    manager.mark_cold(children[0].tokens, children[0].seq_id)
+    manager.mark_cold(children[0].seq_id)
     assert cold_tokens(manager) == set(), "the other child computed the same block"
     manager.check_invariants()
 
@@ -184,7 +183,7 @@ def test_a_parked_child_keeps_the_prefix_it_was_forked_from() -> None:
     child = manager.fork(parent, 4, 1, "g")[0]
     manager.release(child)
     manager.release(parent)
-    manager.mark_cold(parent.tokens, "p")
+    manager.mark_cold("p")
     assert cold_tokens(manager) == set()
 
 
@@ -194,7 +193,7 @@ def test_reattaching_its_own_blocks_keeps_them_private() -> None:
     manager.release(seq)  # parked
     assert manager.attach_prefix(seq) == 4
     manager.release(seq)
-    manager.mark_cold(seq.tokens, "s")
+    manager.mark_cold("s")
     assert cold_tokens(manager) == {(1, 2), (3, 4)}
 
 
@@ -203,7 +202,7 @@ def test_a_child_forked_from_a_parked_parent_keeps_the_prefix_warm() -> None:
     parent = make_computed(manager, "p", [1, 2, 3, 4, 5, 6])
     manager.release(parent)  # parked: it holds no blocks, so the child receives none
     manager.fork(parent, 6, 1, "g")
-    manager.mark_cold(parent.tokens, "p")
+    manager.mark_cold("p")
     assert cold_tokens(manager) == set(), "the child will need these blocks"
 
 
@@ -216,7 +215,7 @@ def test_a_branch_left_behind_by_truncation_does_not_stop_the_marking() -> None:
     seq.num_computed = 4
     manager.commit_full_blocks(seq)
     manager.release(seq)
-    manager.mark_cold(seq.tokens, "s")
+    manager.mark_cold("s")
     assert cold_tokens(manager) == {(1, 2), (3, 4), (5, 6), (7, 8)}
     manager.check_invariants()
 
@@ -233,5 +232,76 @@ def test_blocks_a_parent_seals_after_a_fork_are_shared_with_the_child() -> None:
     parent.num_computed = 6
     manager.commit_full_blocks(parent)
     manager.release(parent)
-    manager.mark_cold(parent.tokens, "p")
+    manager.mark_cold("p")
     assert cold_tokens(manager) == set(), "the child will attach (3, 4) and (5, 6)"
+
+
+def test_blocks_a_child_computes_inside_the_forked_prefix_are_shared() -> None:
+    """Forked before anything was computed: whoever computes the prefix computes it for all."""
+    manager = KVCacheManager(8, 2)
+    parent = Sequence("p", [1, 2, 3, 4, 5, 6], 0, [], SamplingParams())
+    child = manager.fork(parent, 6, 2, "g")[0]
+    assert manager.reserve(child, 6)
+    child.num_computed = 6
+    manager.commit_full_blocks(child)
+    manager.release(child)
+    manager.mark_cold(child.seq_id)
+    assert cold_tokens(manager) == set(), "the parent and the other child need them"
+
+
+def test_truncating_below_the_fork_point_makes_new_blocks_private_again() -> None:
+    manager = KVCacheManager(10, 2)
+    parent = make_computed(manager, "p", [1, 2, 3, 4, 5, 6])
+    manager.fork(parent, 6, 1, "g")  # the child holds all three blocks
+    manager.truncate(parent, 4)
+    parent.tokens += [9, 9]
+    assert manager.reserve(parent, 2)
+    parent.num_computed = 6
+    manager.commit_full_blocks(parent)
+    manager.release(parent)
+    manager.mark_cold("p")
+    assert cold_tokens(manager) == {(9, 9)}
+
+
+def test_a_branch_abandoned_below_a_shared_block_goes_cold() -> None:
+    """Tree search: fork, try a continuation, truncate back to the fork point, try another."""
+    manager = KVCacheManager(10, 2)
+    parent = make_computed(manager, "p", [1, 2])
+    manager.fork(parent, 2, 1, "g")
+    for tail in ([3, 4], [5, 6]):
+        manager.truncate(parent, 2)
+        parent.tokens += tail
+        assert manager.reserve(parent, 2)
+        parent.num_computed = 4
+        manager.commit_full_blocks(parent)
+    manager.release(parent)
+    manager.mark_cold("p")
+    assert cold_tokens(manager) == {(3, 4), (5, 6)}
+    manager.check_invariants()
+
+
+def test_marking_a_long_session_cold_takes_linear_time() -> None:
+    import time
+
+    manager = KVCacheManager(4100, 1)
+    seq = make_computed(manager, "s", list(range(4000)))
+    manager.release(seq)
+    start = time.perf_counter()
+    manager.mark_cold("s")
+    assert time.perf_counter() - start < 0.2, "4,000 blocks; a quadratic walk takes seconds"
+    assert len(cold_tokens(manager)) == 4000
+
+
+def test_a_rebuilt_cache_remembers_fork_points() -> None:
+    manager = KVCacheManager(8, 2)
+    parent = make_computed(manager, "p", [1, 2, 3, 4])
+    child = manager.fork(parent, 4, 1, "g")[0]
+    rebuilt = KVCacheManager(8, 2)
+    rebuilt.adopt_fork_points(manager)
+    redone = Sequence(child.seq_id, child.tokens.copy(), 0, [], SamplingParams())
+    assert rebuilt.reserve(redone, 4)
+    redone.num_computed = 4
+    rebuilt.commit_full_blocks(redone)
+    rebuilt.release(redone)
+    rebuilt.mark_cold(child.seq_id)
+    assert cold_tokens(rebuilt) == set(), "the parent shares these tokens"

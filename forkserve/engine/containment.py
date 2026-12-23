@@ -26,14 +26,13 @@ if TYPE_CHECKING:
 
 FAILURE_MESSAGE = "the model produced no usable scores"
 WRITE_CHECK_SLICE = 512  # slots per check; about 12 MB of K/V for Qwen2.5-0.5B in float32
+BLOCK_CHECK_SLICE = 32  # whole blocks per check; the same 12 MB
 
 
 class Containment:
     """Methods share the engine's single-threaded bookkeeping."""
 
-    def _contain(
-        self, batch: Batch, logits: torch.Tensor, usable: list[bool], events: list[Event]
-    ) -> Batch:
+    def _contain(self, batch: Batch, usable: list[bool], events: list[Event]) -> Batch:
         """Fail the broken requests and return the part of the batch that may be committed."""
         engine = cast("Engine", self)
         bad = [item for item, fine in zip(batch.items, usable, strict=True) if not fine]
@@ -88,14 +87,20 @@ class Containment:
         """Blocks whose stored (committed) K/V holds NaN or infinity, plus their copy sources."""
         engine = cast("Engine", self)
         cache, size = engine.runner.kv_cache, engine.kv.block_size
-        broken: set[int] = set()
+        full: dict[int, None] = {}  # ordered and without repeats
+        tails: dict[int, int] = {}  # partial block -> how many of its slots are stored
         for seq in seqs:
-            for index, block in enumerate(seq.block_table):
-                stored = min(size, seq.num_computed - index * size)
-                if stored <= 0:
-                    break
-                if block not in broken and not torch.isfinite(cache[:, block, :, :stored]).all():
-                    broken.add(block)
+            stored_blocks, tail = divmod(seq.num_computed, size)
+            full.update(dict.fromkeys(seq.block_table[:stored_blocks]))
+            if tail and stored_blocks < len(seq.block_table):
+                block = seq.block_table[stored_blocks]
+                tails[block] = max(tails.get(block, 0), tail)
+        broken = _non_finite_blocks(cache, list(full))
+        broken.update(
+            block
+            for block, stored in tails.items()
+            if block not in full and not torch.isfinite(cache[:, block, :, :stored]).all()
+        )
         # A copy made this step holds what its source holds, and the source has other users.
         broken.update(src for src, dst, _ in engine.runner.last_copies if dst in broken)
         return broken
@@ -141,8 +146,28 @@ class Containment:
             if seq.state == SeqState.RUNNING and seq.seq_id in engine._turns:
                 engine.scheduler.preempt(seq)
             else:
+                engine._parks += seq.seq_id not in engine._turns  # an idle session
                 engine.kv.release(seq)
         engine.kv.discard(broken)
         cache = engine.runner.kv_cache
         cache[:, torch.tensor(sorted(broken), device=cache.device)] = 0
         return {seq.seq_id for seq in users}
+
+
+def _non_finite_blocks(cache: torch.Tensor, blocks: list[int]) -> set[int]:
+    """Which of these whole blocks hold NaN or infinity, checked a slice of blocks at a time.
+
+    A block's sum is non-finite whenever the block holds NaN or infinity, and summing is
+    several times faster than testing every value. Large finite values can also overflow the
+    sum, so each block whose sum fails is then tested value by value.
+    """
+    broken: set[int] = set()
+    for start in range(0, len(blocks), BLOCK_CHECK_SLICE):
+        part = blocks[start : start + BLOCK_CHECK_SLICE]
+        chunk = cache.index_select(1, torch.tensor(part, device=cache.device))
+        sums = chunk.sum(dim=[dim for dim in range(chunk.dim()) if dim != 1])
+        suspects = [
+            block for block, ok in zip(part, torch.isfinite(sums).tolist(), strict=True) if not ok
+        ]
+        broken.update(block for block in suspects if not torch.isfinite(cache[:, block]).all())
+    return broken

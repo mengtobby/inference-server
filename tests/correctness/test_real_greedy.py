@@ -52,6 +52,9 @@ def run(engine, prompts: list[list[int]]) -> dict[str, list[int]]:
 
 
 @pytest.mark.model
+# About 1,000 forward passes of the real model on a CPU, Hugging Face's and ours: 280 s on the
+# development laptop, too close to the suite's 300 s limit.
+@pytest.mark.timeout(900)
 def test_256_greedy_tokens_match_hugging_face(model_dir: Path, hf_qwen, tokenizer) -> None:
     from forkserve.engine.factory import build_engine
     from forkserve.engine.types import EngineConfig

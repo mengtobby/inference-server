@@ -48,9 +48,10 @@ class KVCacheManager:
         # Grows whenever a claim is dropped or the engine reports a change. While it stays the
         # same, an idle session that could not be parked still cannot be.
         self.changes = 0
-        # How many leading tokens each sequence has shared through forks. Blocks it seals inside
-        # that prefix are shared from the start, even if a child has not attached them yet.
+        # How many leading tokens each sequence shares with a fork parent or children. Blocks it
+        # seals inside that prefix are shared from the start, even if nobody else has them yet.
         self._forked_upto: dict[str, int] = {}
+        self._sealed: dict[str, set[PrefixNode]] = {}  # blocks each sequence sealed alone
 
     def num_free_blocks(self) -> int:
         """Count blocks available without eviction."""
@@ -83,6 +84,14 @@ class KVCacheManager:
     def forget(self, seq_id: str) -> None:
         """Drop what is remembered about a sequence that has ended for good."""
         self._forked_upto.pop(seq_id, None)
+        self._sealed.pop(seq_id, None)
+
+    def adopt_fork_points(self, old: "KVCacheManager") -> None:
+        """Keep fork points across a rebuild. They are plain numbers, safe to carry over."""
+        self._forked_upto = dict(old._forked_upto)
+
+    def _share_prefix(self, seq_id: str, length: int) -> None:
+        self._forked_upto[seq_id] = max(length, self._forked_upto.get(seq_id, 0))
 
     @staticmethod
     def _share(node: PrefixNode, user: str | None) -> None:
@@ -253,6 +262,8 @@ class KVCacheManager:
             if node is None:
                 owner = None if end <= shared else seq.seq_id
                 node = self.tree.insert(parent, key, block, self.clock(), owner)
+                if owner is not None:
+                    self._sealed.setdefault(owner, set()).add(node)
             elif node.block != block:
                 self._share(node, seq.seq_id)
                 self._claim(node.block)
@@ -288,7 +299,7 @@ class KVCacheManager:
         # of them right now (parked, or still computing them).
         for node in self._walk(seq.tokens[:at_token], self.tree.root, 0):
             self._share(node, None)
-        self._forked_upto[seq.seq_id] = max(at_token, self._forked_upto.get(seq.seq_id, 0))
+        self._share_prefix(seq.seq_id, at_token)
         return [self._child(seq, name, at_token, computed, blocks, fork_group_id) for name in ids]
 
     def _child(
@@ -317,6 +328,7 @@ class KVCacheManager:
             if node is not None:
                 self._share(node, None)
                 self.tree.touch(node, self.clock())
+        self._share_prefix(name, at_token)
         self._register(child)
         return child
 
@@ -326,6 +338,8 @@ class KVCacheManager:
             raise ValueError("invalid truncation")
         seq.tokens = seq.tokens[:to_token]
         seq.num_computed = min(seq.num_computed, to_token)
+        if seq.seq_id in self._forked_upto:  # what it grows from here on is its own again
+            self._forked_upto[seq.seq_id] = min(self._forked_upto[seq.seq_id], to_token)
         count = (seq.num_computed + self.block_size - 1) // self.block_size
         for block in seq.block_table[count:]:
             self._drop(block)
@@ -340,38 +354,33 @@ class KVCacheManager:
         seq.num_computed = 0
         self._register(seq)
 
-    def mark_cold(self, tokens: list[int], owner: str) -> None:
-        """Make `owner`'s private blocks on this path the first to be evicted. Call after release.
+    def mark_cold(self, owner: str) -> None:
+        """Make `owner`'s private blocks the first to be evicted. Call after releasing it.
 
-        Walks back from the deepest cached block and stops at the first block someone else has
-        used: a fork child, a sibling that computed the same tokens, or a request that matched it.
-        Everything above such a block was used by that someone too. A later match makes a cold
-        block normal again.
+        A block goes cold only once every block below it is cold, so a path someone else
+        continues from stays warm. Covers branches it left behind by truncating. Takes time in
+        proportion to the blocks it sealed. A later match makes a cold block normal again.
         """
-        for node in reversed(self._walk(tokens, self.tree.root, 0)):
-            if not self._private(node, owner):
-                return
-            # Branches it left behind (by truncating) are its own and go cold with it.
-            others = [c for c in node.children.values() if not self._chill(c, owner)]
-            if any(c.last_access != -math.inf for c in others):
-                return  # another path continues from here
+        private = [
+            node
+            for node in self._sealed.pop(owner, ())
+            if node.owner == owner
+            and self.tree.node_for_block(node.block) is node
+            and self.tree.is_cached(node.block)
+        ]
+        warm = {
+            node: sum(c.last_access != -math.inf for c in node.children.values())
+            for node in private
+        }
+        ready = [node for node, count in warm.items() if count == 0]
+        while ready:
+            node = ready.pop()
             self.tree.touch(node, -math.inf)
-
-    def _private(self, node: PrefixNode, owner: str) -> bool:
-        return node.owner == owner and self.tree.is_cached(node.block)
-
-    def _chill(self, top: PrefixNode, owner: str) -> bool:
-        """Mark a whole subtree cold if every block in it is `owner`'s private, unused block."""
-        subtree, stack = [], [top]
-        while stack:
-            node = stack.pop()
-            if not self._private(node, owner):
-                return False
-            subtree.append(node)
-            stack.extend(node.children.values())
-        for node in subtree:
-            self.tree.touch(node, -math.inf)
-        return True
+            parent = node.parent
+            if parent in warm:
+                warm[parent] -= 1
+                if warm[parent] == 0:
+                    ready.append(parent)
 
     def discard(self, blocks: set[int]) -> None:
         """Forget unused blocks whose contents are broken, and every cached block after them.

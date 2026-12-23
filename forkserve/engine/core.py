@@ -75,12 +75,15 @@ class Engine(Sessions, Admission, Containment):
 
     def _reset_bookkeeping(self) -> None:
         """Start with an empty block pool and empty queues. Allocates no tensors."""
+        old = getattr(self, "kv", None)
         self.kv = KVCacheManager(
             self.config.num_blocks,
             self.config.block_size,
             self.config.enable_prefix_cache,
             self.clock,
         )
+        if old is not None:
+            self.kv.adopt_fork_points(old)
         self.scheduler = Scheduler(
             self.kv, self.config.scheduler, reclaim_idle=self.reclaim_idle, clock=self.clock
         )
@@ -261,16 +264,14 @@ class Engine(Sessions, Admission, Containment):
         usable = usable_rows(logits)
         writes = self._writes_finite(batch)
         usable = [scores and written for scores, written in zip(usable, writes, strict=True)]
+        ran = batch
         if not all(usable):  # checked before anything from this step enters the shared cache
-            kept = self._contain(batch, logits, usable, events)
-            kept_ids = {id(item) for item in kept.items}
-            rows = [i for i, item in enumerate(batch.items) if id(item) in kept_ids]
-            if not kept.items:
-                return
-            batch, logits = kept, logits[rows]
+            batch = self._contain(batch, usable, events)
+            kept = {id(item) for item in batch.items}
+            logits = logits[[i for i, item in enumerate(ran.items) if id(item) in kept]]
         self.scheduler.on_step_done(batch, [])
         self._record(
-            batch, before_kv.cow_copies, before_kv.evictions, before_sched.preemptions, start
+            ran, before_kv.cow_copies, before_kv.evictions, before_sched.preemptions, start
         )
         self._sample(batch, logits, events)
 

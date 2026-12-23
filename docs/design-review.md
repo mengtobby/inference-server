@@ -68,10 +68,14 @@ block up from the tree. Prefix matching is therefore repeated during prefill, no
 ### I2. Drop dead branches as soon as they die
 The spec waits for the whole fork group to finish. Tree search prunes branches while their siblings
 live on, so deleting a session marks its private blocks *cold* (evicted first) immediately. A
-block is private while only the session that sealed it has used it: a fork (including blocks the
-parent seals later inside the forked prefix), a sibling that computed the same tokens, or a
-request that matched it makes it shared, and shared blocks are never marked. Branches the session
-left behind by truncating are its own and go cold with it. Requests that merely finish are not cold, because a chat often continues from them.
+block is private while only the session that sealed it has used it: a fork, a sibling that
+computed the same tokens, or a request that matched it makes it shared, and shared blocks are never
+marked. Every sequence remembers how far it shares tokens through forks, as parent or child, so a
+block either of them seals later inside that stretch is shared from the start. Truncating below
+that point shortens it, and a cache rebuilt after a failure keeps it. Branches the session left
+behind by truncating are its own and go cold with it, even below a block that is shared; marking
+walks only the blocks the session sealed, leaf first, so it takes time in proportion to them.
+Requests that merely finish are not cold, because a chat often continues from them.
 
 ### I3. Random numbers that survive forks and preemption
 Each random draw is a pure function of `(seed, position)`. There is no generator state to copy on a
@@ -96,7 +100,8 @@ infinite key can get zero weight from its writer's own query, so the writer's sc
 a later query with the opposite sign would turn it into NaN. With both checks, everything stored
 is finite, so a failure is the fault of that step for that request. Only that request fails;
 everyone else keeps their cache and this step's work. As a safeguard against memory corrupted some
-other way, the stored K/V the failed rows read is checked too: a block holding NaN or infinity is
+other way, the stored K/V the failed rows read is checked too (summing each block first, so a
+long sequence takes milliseconds, not seconds): a block holding NaN or infinity is
 removed from the cache along with everything cached after it (and the source of a copy-on-write
 made from it this step), and every sequence using it computes it again. What the failed rows
 wrote is zeroed, because a GPU kernel that reads whole blocks would turn a leftover NaN into NaN
@@ -128,7 +133,7 @@ changing anything else.
 - **Changes to section 09.** Additions only; no signature was removed.
   - `Sequence.next_position` and `Sequence.is_replay` (B2).
   - `slot_mapping` may contain `-1`, meaning "do not write this token's K/V" (B2).
-  - `KVCacheManager.mark_cold(tokens, owner)` (I2), `discard(blocks)` (I7) and
+  - `KVCacheManager.mark_cold(owner)` (I2), `discard(blocks)` (I7) and
     `attach_prefix(seq)` (I1).
   - `Scheduler` takes a `reclaim_idle(shortage)` callback (B7).
 - **Changes to section 03 invariants.** 3 and 4 use *sealed* and *cached* (B1, B4), 5 uses
