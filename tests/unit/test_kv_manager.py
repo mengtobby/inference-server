@@ -297,7 +297,7 @@ def test_a_rebuilt_cache_remembers_fork_points() -> None:
     parent = make_computed(manager, "p", [1, 2, 3, 4])
     child = manager.fork(parent, 4, 1, "g")[0]
     rebuilt = KVCacheManager(8, 2)
-    rebuilt.adopt_fork_points(manager)
+    rebuilt.adopt_fork_points(manager, keep={child.seq_id})
     redone = Sequence(child.seq_id, child.tokens.copy(), 0, [], SamplingParams())
     assert rebuilt.reserve(redone, 4)
     redone.num_computed = 4
@@ -305,3 +305,63 @@ def test_a_rebuilt_cache_remembers_fork_points() -> None:
     rebuilt.release(redone)
     rebuilt.mark_cold(child.seq_id)
     assert cold_tokens(rebuilt) == set(), "the parent shares these tokens"
+
+
+def test_a_rebuilt_cache_forgets_fork_points_of_sequences_that_ended() -> None:
+    manager = KVCacheManager(8, 2)
+    parent = make_computed(manager, "p", [1, 2, 3, 4])
+    manager.fork(parent, 4, 2, "g", ["c1", "c2"])
+    rebuilt = KVCacheManager(8, 2)
+    rebuilt.adopt_fork_points(manager, keep={"c1"})
+    assert set(rebuilt._forked) == {"c1"}
+
+
+def test_regrowing_the_forked_tokens_after_truncating_keeps_them_shared() -> None:
+    manager = KVCacheManager(8, 2)
+    parent = make_computed(manager, "p", [1, 2, 3, 4])
+    child = manager.fork(parent, 4, 1, "g")[0]
+    manager.release(child)  # parked: it holds no blocks and will need these tokens again
+    manager.truncate(parent, 2)
+    while manager.num_evictable_blocks():
+        manager.allocator.release(manager.tree.evict())
+    parent.tokens.extend([3, 4])  # the same tokens again, as greedy decoding would give
+    assert manager.reserve(parent, 2)
+    parent.num_computed = 4
+    manager.commit_full_blocks(parent)
+    manager.release(parent)
+    manager.mark_cold("p")
+    assert cold_tokens(manager) == set(), "the parked child continues from (3, 4)"
+
+
+def test_blocks_stop_being_recorded_as_private_once_shared_evicted_or_removed() -> None:
+    manager = KVCacheManager(12, 2)
+    seq = make_computed(manager, "a", [1, 2, 3, 4, 5, 6, 7, 8])
+    other = Sequence("b", [1, 2, 9, 9], 0, [], SamplingParams())
+    manager.attach_prefix(other)  # shares (1, 2)
+    manager.check_invariants()
+    manager.release(seq)
+    big = Sequence("c", list(range(100, 118)), 0, [], SamplingParams())
+    assert manager.reserve(big, 18)  # 9 blocks, one more than are free: evicts (7, 8)
+    manager.release(big)
+    manager.check_invariants()
+    manager.discard({_block(manager, (5, 6))})
+    manager.check_invariants()
+    assert {node.tokens for node in manager._sealed.get("a", ())} == {(3, 4)}
+
+
+def _block(manager: KVCacheManager, tokens: tuple[int, ...]) -> int:
+    return next(node.block for node in manager.tree.nodes() if node.tokens == tokens)
+
+
+def test_private_records_stay_bounded_for_a_session_that_keeps_truncating() -> None:
+    manager = KVCacheManager(24, 2)
+    seq = make_computed(manager, "s", [1, 2])
+    for round_ in range(200):
+        grown = [round_ * 100 + i for i in range(16)]
+        seq.tokens.extend(grown)
+        assert manager.reserve(seq, len(grown))
+        seq.num_computed = len(seq.tokens)
+        manager.commit_full_blocks(seq)
+        manager.truncate(seq, 2)
+    assert len(manager._sealed["s"]) <= len(manager.tree.nodes())
+    manager.check_invariants()

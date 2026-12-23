@@ -82,8 +82,8 @@ class Engine(Sessions, Admission, Containment):
             self.config.enable_prefix_cache,
             self.clock,
         )
-        if old is not None:
-            self.kv.adopt_fork_points(old)
+        if old is not None:  # only sessions outlive a rebuild
+            self.kv.adopt_fork_points(old, keep={s.seq.seq_id for s in self._sessions.values()})
         self.scheduler = Scheduler(
             self.kv, self.config.scheduler, reclaim_idle=self.reclaim_idle, clock=self.clock
         )

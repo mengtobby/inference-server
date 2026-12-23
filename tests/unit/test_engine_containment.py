@@ -303,3 +303,13 @@ def test_large_finite_values_are_not_mistaken_for_broken_ones():
     )
     seq = Sequence("big", list(range(41)), 40, [0, 1, 2], SamplingParams())
     assert Containment._broken_blocks(engine, [seq]) == set()
+
+
+def test_block_sums_do_not_overflow_in_half_precision():
+    """Summing in float16 overflows for ordinary keys and turns every block into a suspect."""
+    from forkserve.engine.containment import _block_sums
+
+    cache = torch.full((24, 4, 2, 16, 2, 64), 60.0, dtype=torch.float16)
+    cache[0, 2, 0, 0, 0, 0] = math.nan
+    finite = torch.isfinite(_block_sums(cache, [0, 1, 2])).tolist()
+    assert finite == [True, True, False]

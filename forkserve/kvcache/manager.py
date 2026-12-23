@@ -50,7 +50,7 @@ class KVCacheManager:
         self.changes = 0
         # How many leading tokens each sequence shares with a fork parent or children. Blocks it
         # seals inside that prefix are shared from the start, even if nobody else has them yet.
-        self._forked_upto: dict[str, int] = {}
+        self._forked: dict[str, tuple[int, ...]] = {}  # tokens each sequence shares via forks
         self._sealed: dict[str, set[PrefixNode]] = {}  # blocks each sequence sealed alone
 
     def num_free_blocks(self) -> int:
@@ -83,21 +83,30 @@ class KVCacheManager:
 
     def forget(self, seq_id: str) -> None:
         """Drop what is remembered about a sequence that has ended for good."""
-        self._forked_upto.pop(seq_id, None)
+        self._forked.pop(seq_id, None)
         self._sealed.pop(seq_id, None)
 
-    def adopt_fork_points(self, old: "KVCacheManager") -> None:
-        """Keep fork points across a rebuild. They are plain numbers, safe to carry over."""
-        self._forked_upto = dict(old._forked_upto)
+    def adopt_fork_points(self, old: "KVCacheManager", keep: set[str]) -> None:
+        """Carry the fork points of the sequences in `keep` into a rebuilt cache."""
+        self._forked = {seq_id: tokens for seq_id, tokens in old._forked.items() if seq_id in keep}
 
-    def _share_prefix(self, seq_id: str, length: int) -> None:
-        self._forked_upto[seq_id] = max(length, self._forked_upto.get(seq_id, 0))
+    def _share_prefix(self, seq_id: str, tokens: tuple[int, ...]) -> None:
+        """Record tokens a sequence shares through a fork; a longer record that agrees stays."""
+        old = self._forked.get(seq_id)
+        if old is None or len(old) <= len(tokens) or old[: len(tokens)] != tokens:
+            self._forked[seq_id] = tokens
 
-    @staticmethod
-    def _share(node: PrefixNode, user: str | None) -> None:
+    def _share(self, node: PrefixNode, user: str | None) -> None:
         """A second user makes a block shared, so it is nobody's private block any more."""
-        if node.owner != user:
+        if node.owner is not None and node.owner != user:
+            self._unseal(node)
             node.owner = None
+
+    def _unseal(self, node: PrefixNode) -> None:
+        """Stop listing a node among its owner's private blocks."""
+        sealed = self._sealed.get(node.owner) if node.owner is not None else None
+        if sealed is not None:
+            sealed.discard(node)
 
     def _drop(self, block: int) -> None:
         self.changes += 1
@@ -213,8 +222,9 @@ class KVCacheManager:
         offset = seq.num_computed % self.block_size
         target = len(seq.block_table) + need - int(cow)
         while self.num_free_blocks() < need:
-            block = self.tree.evict()
-            self.allocator.release(block)
+            node = self.tree.evict_node()
+            self._unseal(node)
+            self.allocator.release(node.block)
             self._evictions += 1
         if cow:
             src = seq.block_table[-1]
@@ -253,14 +263,15 @@ class KVCacheManager:
         )
         if parent is None:
             raise RuntimeError("missing sealed predecessor")
-        shared = self._forked_upto.get(seq.seq_id, 0)
+        forked = self._forked.get(seq.seq_id, ())
         while index < full:
             block = seq.block_table[index]
             end = (index + 1) * self.block_size
             key = tuple(seq.tokens[end - self.block_size : end])
             node = parent.children.get(key)
             if node is None:
-                owner = None if end <= shared else seq.seq_id
+                # A block holding the forked tokens is one the other side of the fork can use.
+                owner = None if forked[end - self.block_size : end] == key else seq.seq_id
                 node = self.tree.insert(parent, key, block, self.clock(), owner)
                 if owner is not None:
                     self._sealed.setdefault(owner, set()).add(node)
@@ -297,23 +308,24 @@ class KVCacheManager:
         blocks = seq.block_table[: (computed + self.block_size - 1) // self.block_size]
         # The children will need the cached blocks of this prefix even if the parent holds none
         # of them right now (parked, or still computing them).
+        prefix = tuple(seq.tokens[:at_token])
         for node in self._walk(seq.tokens[:at_token], self.tree.root, 0):
             self._share(node, None)
-        self._share_prefix(seq.seq_id, at_token)
-        return [self._child(seq, name, at_token, computed, blocks, fork_group_id) for name in ids]
+        self._share_prefix(seq.seq_id, prefix)
+        return [self._child(seq, name, prefix, computed, blocks, fork_group_id) for name in ids]
 
     def _child(
         self,
         parent: Sequence,
         name: str,
-        at_token: int,
+        prefix: tuple[int, ...],
         computed: int,
         blocks: list[int],
         group: str,
     ) -> Sequence:
         child = Sequence(
             seq_id=name,
-            tokens=parent.tokens[:at_token],
+            tokens=list(prefix),
             num_computed=computed,
             block_table=blocks.copy(),
             params=replace(parent.params, stop_token_ids=parent.params.stop_token_ids.copy()),
@@ -328,7 +340,7 @@ class KVCacheManager:
             if node is not None:
                 self._share(node, None)
                 self.tree.touch(node, self.clock())
-        self._share_prefix(name, at_token)
+        self._share_prefix(name, prefix)
         self._register(child)
         return child
 
@@ -338,8 +350,6 @@ class KVCacheManager:
             raise ValueError("invalid truncation")
         seq.tokens = seq.tokens[:to_token]
         seq.num_computed = min(seq.num_computed, to_token)
-        if seq.seq_id in self._forked_upto:  # what it grows from here on is its own again
-            self._forked_upto[seq.seq_id] = min(self._forked_upto[seq.seq_id], to_token)
         count = (seq.num_computed + self.block_size - 1) // self.block_size
         for block in seq.block_table[count:]:
             self._drop(block)
@@ -361,13 +371,7 @@ class KVCacheManager:
         continues from stays warm. Covers branches it left behind by truncating. Takes time in
         proportion to the blocks it sealed. A later match makes a cold block normal again.
         """
-        private = [
-            node
-            for node in self._sealed.pop(owner, ())
-            if node.owner == owner
-            and self.tree.node_for_block(node.block) is node
-            and self.tree.is_cached(node.block)
-        ]
+        private = [node for node in self._sealed.pop(owner, ()) if self.tree.is_cached(node.block)]
         warm = {
             node: sum(c.last_access != -math.inf for c in node.children.values())
             for node in private
@@ -393,8 +397,9 @@ class KVCacheManager:
                 raise ValueError("cannot discard a block that is in use")
             node = self.tree.node_for_block(block)
             if node is not None:
-                for freed in self.tree.remove(node):
-                    self.allocator.release(freed)
+                for removed in self.tree.remove(node):
+                    self._unseal(removed)
+                    self.allocator.release(removed.block)
         self.changes += 1
 
     def num_reclaimable_by_release(self, seq: Sequence) -> int:
@@ -461,3 +466,7 @@ class KVCacheManager:
             if self.tree.is_cached(node.block) and not node.children
         }
         assert eligible == self.tree.queued_leaves(), "evictable leaf index"
+        for owner, sealed in self._sealed.items():
+            for node in sealed:
+                assert node.owner == owner, f"shared block listed as private: {owner}"
+                assert self.tree.node_for_block(node.block) is node, f"gone block listed: {owner}"

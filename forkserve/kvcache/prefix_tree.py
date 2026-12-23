@@ -81,6 +81,10 @@ class PrefixTree:
 
     def evict(self) -> int:
         """Remove the oldest eligible leaf and expose its parent when appropriate."""
+        return self.evict_node().block
+
+    def evict_node(self) -> PrefixNode:
+        """Remove the oldest eligible leaf and return it."""
         while self._heap:
             _, _, version, node = heapq.heappop(self._heap)
             if (
@@ -96,11 +100,11 @@ class PrefixTree:
                 del self._blocks[node.block]
                 self._cached.remove(node.block)
                 self.update(parent)
-                return node.block
+                return node
         raise RuntimeError("no evictable leaf")
 
-    def remove(self, node: PrefixNode) -> list[int]:
-        """Remove a node and everything below it; return their blocks. All must be cached."""
+    def remove(self, node: PrefixNode) -> list[PrefixNode]:
+        """Remove a node and everything below it, and return them. All must be cached."""
         subtree, stack = [], [node]
         while stack:
             current = stack.pop()
@@ -116,7 +120,7 @@ class PrefixTree:
             del self._blocks[current.block]
             self._cached.remove(current.block)
         self.update(parent)
-        return [current.block for current in subtree]
+        return subtree
 
     def node_for_block(self, block: int) -> PrefixNode | None:
         """Find a sealed block in constant time."""

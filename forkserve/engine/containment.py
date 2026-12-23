@@ -164,10 +164,15 @@ def _non_finite_blocks(cache: torch.Tensor, blocks: list[int]) -> set[int]:
     broken: set[int] = set()
     for start in range(0, len(blocks), BLOCK_CHECK_SLICE):
         part = blocks[start : start + BLOCK_CHECK_SLICE]
-        chunk = cache.index_select(1, torch.tensor(part, device=cache.device))
-        sums = chunk.sum(dim=[dim for dim in range(chunk.dim()) if dim != 1])
+        sums = _block_sums(cache, part)
         suspects = [
             block for block, ok in zip(part, torch.isfinite(sums).tolist(), strict=True) if not ok
         ]
         broken.update(block for block in suspects if not torch.isfinite(cache[:, block]).all())
     return broken
+
+
+def _block_sums(cache: torch.Tensor, blocks: list[int]) -> torch.Tensor:
+    """Each block's sum, in float32 so ordinary half-precision values do not overflow it."""
+    chunk = cache.index_select(1, torch.tensor(blocks, device=cache.device))
+    return chunk.sum(dim=[dim for dim in range(chunk.dim()) if dim != 1], dtype=torch.float32)
