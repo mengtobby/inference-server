@@ -162,4 +162,4 @@ def test_interruptions_never_corrupt_anything(model, seed, monkeypatch, caplog):
     stats = engine.stats()
     assert (stats.referenced_blocks, stats.sessions) == (0, 0)
     assert not engine.kv.live and not engine._seqs and not engine._turns
-    assert not engine.kv._forked and not engine.kv._sealed, "remembered after everything ended"
+    assert not engine.kv._family and not engine.kv._sealed, "remembered after everything ended"

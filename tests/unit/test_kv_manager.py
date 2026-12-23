@@ -102,9 +102,9 @@ def test_release_and_fork_refresh_recency_and_cold_first() -> None:
     c_block = c.block_table[0]
     manager.release(c)
     manager.mark_cold("c")
-    assert manager.tree.evict() == c_block
-    assert manager.tree.evict() == b_block
-    assert manager.tree.evict() == a_block
+    assert manager.tree.evict_node().block == c_block
+    assert manager.tree.evict_node().block == b_block
+    assert manager.tree.evict_node().block == a_block
 
 
 def test_pending_copy_chain_has_original_source() -> None:
@@ -313,7 +313,7 @@ def test_a_rebuilt_cache_forgets_fork_points_of_sequences_that_ended() -> None:
     manager.fork(parent, 4, 2, "g", ["c1", "c2"])
     rebuilt = KVCacheManager(8, 2)
     rebuilt.adopt_fork_points(manager, keep={"c1"})
-    assert set(rebuilt._forked) == {"c1"}
+    assert set(rebuilt._family) == {"c1"}
 
 
 def test_regrowing_the_forked_tokens_after_truncating_keeps_them_shared() -> None:
@@ -323,7 +323,7 @@ def test_regrowing_the_forked_tokens_after_truncating_keeps_them_shared() -> Non
     manager.release(child)  # parked: it holds no blocks and will need these tokens again
     manager.truncate(parent, 2)
     while manager.num_evictable_blocks():
-        manager.allocator.release(manager.tree.evict())
+        manager.allocator.release(manager.tree.evict_node().block)
     parent.tokens.extend([3, 4])  # the same tokens again, as greedy decoding would give
     assert manager.reserve(parent, 2)
     parent.num_computed = 4
@@ -365,3 +365,65 @@ def test_private_records_stay_bounded_for_a_session_that_keeps_truncating() -> N
         manager.truncate(seq, 2)
     assert len(manager._sealed["s"]) <= len(manager.tree.nodes())
     manager.check_invariants()
+
+
+def test_a_block_is_shared_only_when_its_whole_path_was_forked() -> None:
+    manager = KVCacheManager(16, 2)
+    parent = make_computed(manager, "p", [1, 2, 3, 4, 5, 6, 7, 8])
+    manager.release(manager.fork(parent, 8, 1, "g")[0])
+    manager.truncate(parent, 2)
+    parent.tokens.extend([9, 9, 5, 6, 7, 8])  # differs in one block, then the same tokens again
+    assert manager.reserve(parent, 6)
+    parent.num_computed = 8
+    manager.commit_full_blocks(parent)
+    manager.release(parent)
+    manager.mark_cold("p")
+    assert cold_tokens(manager) == {(9, 9), (5, 6), (7, 8)}, "no fork reaches (5, 6) after (9, 9)"
+
+
+def test_an_earlier_fork_stays_shared_after_a_later_one() -> None:
+    manager = KVCacheManager(6, 2)
+    parent = make_computed(manager, "p", [1, 2, 3, 4])
+    manager.release(manager.fork(parent, 4, 1, "g", ["c1"])[0])  # parked; needs (3, 4) again
+    manager.truncate(parent, 2)
+    parent.tokens.extend([7, 8])
+    assert manager.reserve(parent, 2)
+    parent.num_computed = 4
+    manager.commit_full_blocks(parent)
+    manager.fork(parent, 4, 1, "g", ["c2"])
+    manager.truncate(parent, 2)
+    big = Sequence("big", list(range(100, 108)), 0, [], SamplingParams())
+    assert manager.reserve(big, 8)  # evicts c1's (3, 4)
+    manager.release(big)
+    parent.tokens.extend([3, 4])
+    assert manager.reserve(parent, 2)
+    parent.num_computed = 4
+    manager.commit_full_blocks(parent)
+    manager.release(parent)
+    manager.mark_cold("p")
+    assert cold_tokens(manager) == set(), "c1 continues from (3, 4)"
+    manager.check_invariants()
+
+
+def test_a_fork_family_shares_one_record() -> None:
+    manager = KVCacheManager(260, 2)
+    parent = make_computed(manager, "p", list(range(400)))
+    children = [manager.fork(parent, 400, 1, "g")[0] for _ in range(50)]
+    family = manager._family["p"]
+    assert all(manager._family[child.seq_id] is family for child in children)
+    assert len(family) == 200, "one entry per forked block, however many forks"
+
+
+def test_a_sequence_can_go_on_after_being_marked_cold() -> None:
+    manager = KVCacheManager(8, 2)
+    seq = make_computed(manager, "s", [1, 2, 3, 4])
+    manager.release(seq)
+    manager.mark_cold("s")
+    seq.tokens.extend([5, 6])  # what the property test found: the same id computes again
+    assert manager.reserve(seq, 6)
+    seq.num_computed = 6
+    manager.commit_full_blocks(seq)
+    manager.check_invariants()
+    manager.release(seq)
+    manager.mark_cold("s")
+    assert cold_tokens(manager) == {(1, 2), (3, 4), (5, 6)}

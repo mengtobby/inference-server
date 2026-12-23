@@ -4,12 +4,18 @@ import heapq
 from dataclasses import dataclass, field
 
 
+def chain_hash(parent: int, tokens: tuple[int, ...]) -> int:
+    """Name a block by its whole path: its parent's chain and its own tokens."""
+    return hash((parent, tokens))
+
+
 @dataclass(eq=False)
 class PrefixNode:
     """A sealed block and its exact edge from its parent.
 
     `owner` is the sequence that sealed it, until any other sequence uses it; then it is None.
-    Only blocks a sequence made and used alone are its private blocks.
+    Only blocks a sequence made and used alone are its private blocks. `chain` names the whole
+    path to the block (see chain_hash), so equal tokens on different paths have different chains.
     """
 
     block: int
@@ -19,6 +25,7 @@ class PrefixNode:
     children: dict[tuple[int, ...], "PrefixNode"] = field(default_factory=dict)
     version: int = 0
     owner: str | None = None
+    chain: int = 0
 
 
 class PrefixTree:
@@ -66,6 +73,7 @@ class PrefixTree:
         if tokens in parent.children or block in self._blocks:
             raise ValueError("duplicate edge or block")
         node = PrefixNode(block, tokens, parent, when, owner=owner)
+        node.chain = chain_hash(parent.chain, tokens)
         parent.children[tokens] = node
         self._blocks[block] = node
         self.update(parent)
@@ -79,12 +87,8 @@ class PrefixTree:
             self._cached.discard(node.block)
         self.update(node)
 
-    def evict(self) -> int:
-        """Remove the oldest eligible leaf and expose its parent when appropriate."""
-        return self.evict_node().block
-
     def evict_node(self) -> PrefixNode:
-        """Remove the oldest eligible leaf and return it."""
+        """Remove the oldest eligible leaf, expose its parent when appropriate, and return it."""
         while self._heap:
             _, _, version, node = heapq.heappop(self._heap)
             if (

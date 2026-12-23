@@ -70,10 +70,12 @@ The spec waits for the whole fork group to finish. Tree search prunes branches w
 live on, so deleting a session marks its private blocks *cold* (evicted first) immediately. A
 block is private while only the session that sealed it has used it: a fork, a sibling that
 computed the same tokens, or a request that matched it makes it shared, and shared blocks are never
-marked. Every sequence remembers the tokens it shares through forks, as parent or child, so a
-block either of them seals later holding those same tokens is shared from the start, even after
-truncating and growing them again; different tokens are its own. Sessions keep these records
-through a cache rebuilt after a failure; requests that were dropped lose theirs. Each sequence's
+marked. Each block is named by a hash of its whole path (its parent's name and its own tokens).
+A parent and everything forked from it, at any depth, share one set of the names of every path
+they forked, so a block any of them seals later on one of those paths is shared from the start,
+even after truncating and growing the same tokens again; a path no fork took is private. The set
+costs one number per forked block, however many forks share it. Sessions keep these sets through
+a cache rebuilt after a failure; requests that were dropped lose theirs. Each sequence's
 list of private blocks loses a block as soon as it is shared, evicted or removed, so it is never
 larger than the cache. Branches the session left
 behind by truncating are its own and go cold with it, even below a block that is shared; marking
