@@ -411,7 +411,7 @@ def test_a_fork_family_shares_one_record() -> None:
     manager = KVCacheManager(260, 2)
     parent = make_computed(manager, "p", list(range(400)))
     children = [manager.fork(parent, 400, 1, "g")[0] for _ in range(50)]
-    assert manager.families.size("p") == 200, "one entry per forked block, however many forks"
+    assert manager.families.size("p") == 200, "one path per forked block in the family"
     assert all(manager.families.size(child.seq_id) == 200 for child in children)
 
 
@@ -458,3 +458,55 @@ def test_forks_record_nothing_without_a_prefix_cache() -> None:
     manager = KVCacheManager(8, 2, enable_prefix_cache=False)
     manager.fork(make_computed(manager, "p", [1, 2, 3, 4]), 4, 2, "g")
     assert not manager.families
+
+
+def test_siblings_keep_sharing_after_their_parent_ends() -> None:
+    manager = KVCacheManager(16, 2)
+    parent = make_computed(manager, "p", [1, 2, 3, 4, 5, 6, 7, 8])
+    first = manager.fork(parent, 8, 1, "g", ["c1"])[0]
+    first.tokens.extend([9, 9])
+    manager.fork(parent, 8, 1, "g", ["c2"])
+    manager.release(parent)
+    manager.forget("p")
+    assert manager.families.members() == {"c1", "c2"}
+    assert manager.families.size("c1") == 4, "the prefix they both hold, not c1's own (9, 9)"
+    manager.check_invariants()
+
+
+def test_a_grandparent_and_grandchild_keep_sharing_when_the_middle_ends() -> None:
+    manager = KVCacheManager(16, 2)
+    base = make_computed(manager, "b", [1, 2, 3, 4])
+    middle = manager.fork(base, 4, 1, "g", ["m"])[0]
+    middle.tokens.extend([5, 6])
+    manager.fork(middle, 6, 1, "g", ["gc"])
+    manager.release(middle)
+    manager.forget("m")
+    assert manager.families.members() == {"b", "gc"}
+    assert manager.families.size("b") == 2, "(1, 2) and (3, 4); only gc has (5, 6)"
+    manager.check_invariants()
+
+
+def test_fork_rejects_names_that_are_still_remembered() -> None:
+    import pytest
+
+    manager = KVCacheManager(16, 2)
+    parent = make_computed(manager, "p", [1, 2, 3, 4])
+    manager.release(manager.fork(parent, 4, 1, "g", ["c1"])[0])  # parked: not live, still known
+    for taken in ("c1", "p"):
+        with pytest.raises(ValueError, match="child ids"):
+            manager.fork(parent, 4, 1, "g", [taken])
+    manager.check_invariants()
+
+
+def test_forgetting_a_parent_of_many_live_forks_is_fast() -> None:
+    import time
+
+    manager = KVCacheManager(8, 2)
+    parent = make_computed(manager, "p", [1, 2])
+    children = [manager.fork(parent, 2, 1, "g")[0] for _ in range(20_000)]
+    start = time.perf_counter()
+    for child in reversed(children):  # newest first: the worst order for a list
+        manager.release(child)
+        manager.forget(child.seq_id)
+    assert time.perf_counter() - start < 1.0, "each forget scanned every fork of the parent"
+    assert not manager.families.members() - {"p"}

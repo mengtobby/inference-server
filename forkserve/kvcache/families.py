@@ -4,19 +4,24 @@ A fork shares the paths of its prefix between the parent and its children. A blo
 them seals later on one of those paths is one the others can use, so it is not private (see
 docs/design-review.md, I2). A path is named by its chain (prefix_tree.chain_hash).
 
-A parent and everything forked from it form a family with one count per path. A fork adds its
-paths while at least two of its members (the parent and its children) are still remembered, and
-takes them back when only one is left: nobody remains to share them with. The last member then
-drops the fork too, so a session forked again and again holds only forks that are still alive.
+A parent and everything forked from it form a family with one count per path for each live fork
+that holds it. A fork counts while at least two of its members (the parent and its children) are
+remembered. When a sequence is forgotten, the forks it leaves with one member each end, and their
+last members become one new fork holding the paths that at least two of them hold: siblings whose
+parent ended, or a grandparent and grandchild whose middle ended, still share their common prefix.
+A sequence left with no fork is dropped, so a session forked again and again holds only the paths
+of forks still alive.
 """
 
+from array import array
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 
 @dataclass(eq=False)
 class _Fork:
-    chains: list[int]
+    chains: array[int]  # 8 bytes a path
     family: Counter[int]
     members: set[str]
 
@@ -26,10 +31,13 @@ class ForkFamilies:
 
     def __init__(self) -> None:
         self._family: dict[str, Counter[int]] = {}
-        self._forks: dict[str, list[_Fork]] = {}
+        self._forks: dict[str, dict[_Fork, None]] = {}  # an ordered set, for fast removal
 
     def __bool__(self) -> bool:
         return bool(self._forks)
+
+    def __contains__(self, seq_id: object) -> bool:
+        return seq_id in self._forks
 
     def members(self) -> set[str]:
         """Every sequence with a fork record."""
@@ -44,23 +52,38 @@ class ForkFamilies:
         family = self._family.get(seq_id)
         return family is not None and chain in family
 
-    def record(self, parent: str, children: list[str], chains: list[int]) -> None:
+    def record(self, parent: str, children: list[str], chains: Iterable[int]) -> None:
         """A parent forked into these children, sharing the paths named by `chains`."""
         family = self._family.setdefault(parent, Counter())
-        fork = _Fork(chains, family, {parent, *children})
-        family.update(chains)
-        self._forks.setdefault(parent, []).append(fork)
-        for child in children:
-            self._family[child] = family
-            self._forks[child] = [fork]
+        self._add(family, {parent, *children}, chains)
+
+    def _add(self, family: Counter[int], members: set[str], chains: Iterable[int]) -> None:
+        fork = _Fork(array("q", chains), family, members)
+        family.update(fork.chains)
+        for member in members:
+            self._family[member] = family
+            self._forks.setdefault(member, {})[fork] = None
 
     def forget(self, seq_id: str) -> None:
-        """Drop a sequence that has ended; a fork left with one member gives its paths back."""
+        """Drop a sequence that has ended, keeping what its relatives still share."""
         self._family.pop(seq_id, None)
-        for fork in self._forks.pop(seq_id, ()):
+        ended = []
+        for fork in self._forks.pop(seq_id, {}):
             fork.members.discard(seq_id)
             if len(fork.members) == 1:
-                self._end(fork, next(iter(fork.members)))
+                ended.append(fork)
+        if not ended:
+            return
+        held: dict[str, set[int]] = {}
+        for fork in ended:
+            held.setdefault(next(iter(fork.members)), set()).update(fork.chains)
+        family = ended[0].family
+        for fork in ended:
+            self._end(fork, next(iter(fork.members)))
+        counts = Counter(chain for chains in held.values() for chain in chains)
+        common = [chain for chain, count in counts.items() if count > 1]
+        if common:
+            self._add(family, set(held), common)
 
     def _end(self, fork: _Fork, last: str) -> None:
         """Nobody is left to share this fork's paths with its last member."""
@@ -69,7 +92,7 @@ class ForkFamilies:
             if fork.family[chain] <= 0:
                 del fork.family[chain]
         records = self._forks[last]
-        records.remove(fork)
+        del records[fork]
         if not records:
             del self._forks[last]
             del self._family[last]

@@ -307,8 +307,8 @@ class KVCacheManager:
         """
         if not 0 < at_token <= len(seq.tokens) or n < 1:
             raise ValueError("invalid fork")
-        ids = child_ids or [f"{seq.seq_id}.{next(self._child_serial)}" for _ in range(n)]
-        if len(ids) != n or len(set(ids)) != n or any(name in self.live for name in ids):
+        ids = child_ids or [self._new_name(seq.seq_id) for _ in range(n)]
+        if len(ids) != n or len(set(ids)) != n or any(self._taken(name, seq) for name in ids):
             raise ValueError("child ids must be n new, distinct names")
         computed = min(at_token, seq.num_computed)
         blocks = seq.block_table[: (computed + self.block_size - 1) // self.block_size]
@@ -321,6 +321,21 @@ class KVCacheManager:
         if self.enable_prefix_cache:
             self.families.record(seq.seq_id, ids, self._chains(prefix, cached))
         return [self._child(seq, name, at_token, computed, blocks, fork_group_id) for name in ids]
+
+    def _taken(self, name: str, parent: Sequence) -> bool:
+        """Whether a name still means a sequence this manager remembers."""
+        return (
+            name == parent.seq_id
+            or name in self.live
+            or name in self.families
+            or name in self._sealed
+        )
+
+    def _new_name(self, parent: str) -> str:
+        while True:
+            name = f"{parent}.{next(self._child_serial)}"
+            if name not in self.live and name not in self.families and name not in self._sealed:
+                return name
 
     def _child(
         self,
