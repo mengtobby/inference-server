@@ -73,8 +73,11 @@ computed the same tokens, or a request that matched it makes it shared, and shar
 marked. Each block is named by a hash of its whole path (its parent's name and its own tokens).
 A parent and everything forked from it, at any depth, share one set of the names of every path
 they forked, so a block any of them seals later on one of those paths is shared from the start,
-even after truncating and growing the same tokens again; a path no fork took is private. The set
-costs one number per forked block, however many forks share it. Sessions keep these sets through
+even after truncating and growing the same tokens again; a path no fork took is private. A fork
+keeps its paths in the set while at least two of its members (the parent and its children) are
+alive, so a session forked again and again holds only the paths of forks still alive. (If a middle
+generation ends while its parent and child live on, their common prefix is no longer marked
+shared: this changes only which blocks are evicted first.) Sessions keep these sets through
 a cache rebuilt after a failure; requests that were dropped lose theirs. Each sequence's
 list of private blocks loses a block as soon as it is shared, evicted or removed, so it is never
 larger than the cache. Branches the session left

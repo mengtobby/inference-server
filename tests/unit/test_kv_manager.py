@@ -102,9 +102,9 @@ def test_release_and_fork_refresh_recency_and_cold_first() -> None:
     c_block = c.block_table[0]
     manager.release(c)
     manager.mark_cold("c")
-    assert manager.tree.evict_node().block == c_block
-    assert manager.tree.evict_node().block == b_block
-    assert manager.tree.evict_node().block == a_block
+    assert manager._evict_one() == c_block
+    assert manager._evict_one() == b_block
+    assert manager._evict_one() == a_block
 
 
 def test_pending_copy_chain_has_original_source() -> None:
@@ -297,7 +297,7 @@ def test_a_rebuilt_cache_remembers_fork_points() -> None:
     parent = make_computed(manager, "p", [1, 2, 3, 4])
     child = manager.fork(parent, 4, 1, "g")[0]
     rebuilt = KVCacheManager(8, 2)
-    rebuilt.adopt_fork_points(manager, keep={child.seq_id})
+    rebuilt.adopt_fork_points(manager, keep={"p", child.seq_id})  # both outlive the rebuild
     redone = Sequence(child.seq_id, child.tokens.copy(), 0, [], SamplingParams())
     assert rebuilt.reserve(redone, 4)
     redone.num_computed = 4
@@ -310,10 +310,12 @@ def test_a_rebuilt_cache_remembers_fork_points() -> None:
 def test_a_rebuilt_cache_forgets_fork_points_of_sequences_that_ended() -> None:
     manager = KVCacheManager(8, 2)
     parent = make_computed(manager, "p", [1, 2, 3, 4])
-    manager.fork(parent, 4, 2, "g", ["c1", "c2"])
+    manager.fork(parent, 4, 3, "g", ["c1", "c2", "c3"])
     rebuilt = KVCacheManager(8, 2)
-    rebuilt.adopt_fork_points(manager, keep={"c1"})
-    assert set(rebuilt._family) == {"c1"}
+    rebuilt.adopt_fork_points(manager, keep={"c1", "c2"})
+    assert rebuilt.families.members() == {"c1", "c2"}
+    rebuilt.forget("c2")
+    assert not rebuilt.families, "c1 alone has nobody to share the fork with"
 
 
 def test_regrowing_the_forked_tokens_after_truncating_keeps_them_shared() -> None:
@@ -323,7 +325,7 @@ def test_regrowing_the_forked_tokens_after_truncating_keeps_them_shared() -> Non
     manager.release(child)  # parked: it holds no blocks and will need these tokens again
     manager.truncate(parent, 2)
     while manager.num_evictable_blocks():
-        manager.allocator.release(manager.tree.evict_node().block)
+        manager._evict_one()
     parent.tokens.extend([3, 4])  # the same tokens again, as greedy decoding would give
     assert manager.reserve(parent, 2)
     parent.num_computed = 4
@@ -409,9 +411,8 @@ def test_a_fork_family_shares_one_record() -> None:
     manager = KVCacheManager(260, 2)
     parent = make_computed(manager, "p", list(range(400)))
     children = [manager.fork(parent, 400, 1, "g")[0] for _ in range(50)]
-    family = manager._family["p"]
-    assert all(manager._family[child.seq_id] is family for child in children)
-    assert len(family) == 200, "one entry per forked block, however many forks"
+    assert manager.families.size("p") == 200, "one entry per forked block, however many forks"
+    assert all(manager.families.size(child.seq_id) == 200 for child in children)
 
 
 def test_a_sequence_can_go_on_after_being_marked_cold() -> None:
@@ -427,3 +428,33 @@ def test_a_sequence_can_go_on_after_being_marked_cold() -> None:
     manager.release(seq)
     manager.mark_cold("s")
     assert cold_tokens(manager) == {(1, 2), (3, 4), (5, 6)}
+
+
+def test_fork_records_end_with_the_forks() -> None:
+    """A long-lived session forked again and again must not keep every fork's paths."""
+    manager = KVCacheManager(64, 2)
+    base = make_computed(manager, "base", list(range(32)))
+    for round_ in range(100):
+        child = manager.fork(base, 32, 1, "g")[0]
+        child.tokens.extend([1000 + round_] * 8)
+        grandchild = manager.fork(child, len(child.tokens), 1, "g")[0]
+        assert manager.families.size("base") > 16
+        for seq in (grandchild, child):
+            manager.release(seq)
+            manager.forget(seq.seq_id)
+    assert manager.families.size("base") == 0
+    manager.check_invariants()
+
+
+def test_a_name_can_be_used_again_after_it_is_forgotten() -> None:
+    manager = KVCacheManager(8, 2)
+    manager.release(make_computed(manager, "a", [1, 2]))
+    manager.forget("a")
+    make_computed(manager, "a", [3, 4])
+    manager.check_invariants()
+
+
+def test_forks_record_nothing_without_a_prefix_cache() -> None:
+    manager = KVCacheManager(8, 2, enable_prefix_cache=False)
+    manager.fork(make_computed(manager, "p", [1, 2, 3, 4]), 4, 2, "g")
+    assert not manager.families

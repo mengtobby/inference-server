@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 
 from forkserve.engine.sequence import Sequence
 from forkserve.kvcache.allocator import BlockAllocator
+from forkserve.kvcache.families import ForkFamilies
 from forkserve.kvcache.prefix_tree import PrefixNode, PrefixTree, chain_hash
 
 
@@ -48,10 +49,9 @@ class KVCacheManager:
         # Grows whenever a claim is dropped or the engine reports a change. While it stays the
         # same, an idle session that could not be parked still cannot be.
         self.changes = 0
-        # How many leading tokens each sequence shares with a fork parent or children. Blocks it
-        # seals inside that prefix are shared from the start, even if nobody else has them yet.
-        # Chains of every block path forked within a family: a parent, its forks, theirs, ...
-        self._family: dict[str, set[int]] = {}
+        # Block paths each sequence shares through forks. Blocks it seals on them are shared
+        # from the start, even if nobody else has them yet.
+        self.families = ForkFamilies()
         self._sealed: dict[str, set[PrefixNode]] = {}  # blocks each sequence sealed alone
 
     def num_free_blocks(self) -> int:
@@ -84,15 +84,16 @@ class KVCacheManager:
 
     def forget(self, seq_id: str) -> None:
         """Drop what is remembered about a sequence that has ended for good."""
-        self._family.pop(seq_id, None)
-        self._sealed.pop(seq_id, None)
+        self.families.forget(seq_id)
+        for node in self._sealed.pop(seq_id, ()):
+            node.owner = None  # nobody's now, so a later sequence of the same name starts clean
 
     def adopt_fork_points(self, old: "KVCacheManager", keep: set[str]) -> None:
         """Carry the fork records of the sequences in `keep` into a rebuilt cache.
 
-        Chains depend only on tokens, so they hold in the new tree; families stay one shared set.
+        Chains depend only on tokens, so they hold in the new tree.
         """
-        self._family = {seq_id: chains for seq_id, chains in old._family.items() if seq_id in keep}
+        self.families = old.families.keep_only(keep)
 
     def _chains(self, tokens: list[int], cached: list[PrefixNode]) -> list[int]:
         """The chain of every full block of these tokens; `cached` is their path in the tree."""
@@ -230,10 +231,7 @@ class KVCacheManager:
         offset = seq.num_computed % self.block_size
         target = len(seq.block_table) + need - int(cow)
         while self.num_free_blocks() < need:
-            node = self.tree.evict_node()
-            self._unseal(node)
-            self.allocator.release(node.block)
-            self._evictions += 1
+            self._evict_one()
         if cow:
             src = seq.block_table[-1]
             dst = self.allocator.alloc()
@@ -271,7 +269,6 @@ class KVCacheManager:
         )
         if parent is None:
             raise RuntimeError("missing sealed predecessor")
-        family = self._family.get(seq.seq_id, set())
         while index < full:
             block = seq.block_table[index]
             end = (index + 1) * self.block_size
@@ -279,7 +276,8 @@ class KVCacheManager:
             node = parent.children.get(key)
             if node is None:
                 # A block on a forked path is one another member of the family can use.
-                owner = None if chain_hash(parent.chain, key) in family else seq.seq_id
+                chain = chain_hash(parent.chain, key)
+                owner = None if self.families.shares(seq.seq_id, chain) else seq.seq_id
                 node = self.tree.insert(parent, key, block, self.clock(), owner)
                 if owner is not None:
                     self._sealed.setdefault(owner, set()).add(node)
@@ -320,14 +318,9 @@ class KVCacheManager:
         cached = self._walk(prefix, self.tree.root, 0)
         for node in cached:
             self._share(node, None)
-        family = self._family.setdefault(seq.seq_id, set())
-        family.update(self._chains(prefix, cached))
-        children = [
-            self._child(seq, name, at_token, computed, blocks, fork_group_id) for name in ids
-        ]
-        for child in children:
-            self._family[child.seq_id] = family
-        return children
+        if self.enable_prefix_cache:
+            self.families.record(seq.seq_id, ids, self._chains(prefix, cached))
+        return [self._child(seq, name, at_token, computed, blocks, fork_group_id) for name in ids]
 
     def _child(
         self,
@@ -435,6 +428,14 @@ class KVCacheManager:
             self._dedupes,
         )
 
+    def _evict_one(self) -> int:
+        """Evict the least recently used cached leaf and return its block, now free."""
+        node = self.tree.evict_node()
+        self._unseal(node)
+        self.allocator.release(node.block)
+        self._evictions += 1
+        return node.block
+
     def check_invariants(self) -> None:
         """Check ownership, exact tree paths, and the cached leaf index."""
         counts: Counter[int] = Counter()
@@ -481,6 +482,7 @@ class KVCacheManager:
             if self.tree.is_cached(node.block) and not node.children
         }
         assert eligible == self.tree.queued_leaves(), "evictable leaf index"
+        self.families.check()
         for owner, sealed in self._sealed.items():
             for node in sealed:
                 assert node.owner == owner, f"shared block listed as private: {owner}"
