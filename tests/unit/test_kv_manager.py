@@ -102,7 +102,7 @@ def test_release_and_fork_refresh_recency_and_cold_first() -> None:
     c_block = c.block_table[0]
     tokens = c.tokens.copy()
     manager.release(c)
-    manager.mark_cold(tokens)
+    manager.mark_cold(tokens, "c")
     assert manager.tree.evict() == c_block
     assert manager.tree.evict() == b_block
     assert manager.tree.evict() == a_block
@@ -134,11 +134,65 @@ def test_fork_ids_survive_release() -> None:
     manager.check_invariants()
 
 
-def test_mark_cold_keeps_the_part_shared_with_family() -> None:
+def cold_tokens(manager: KVCacheManager) -> set[tuple[int, ...]]:
+    return {node.tokens for node in manager.tree.nodes() if node.last_access == float("-inf")}
+
+
+def test_mark_cold_marks_only_blocks_the_sequence_made_alone() -> None:
     manager = KVCacheManager(8, 2)
     seq = make_computed(manager, "a", [1, 2, 3, 4, 5, 6])
     manager.release(seq)
-    manager.mark_cold([1, 2, 3, 4, 5, 6], keep=3)
-    cold = {node.tokens for node in manager.tree.nodes() if node.last_access == float("-inf")}
-    assert cold == {(5, 6)}, "block (3, 4) holds token 3, which the family still uses"
+    manager.mark_cold(seq.tokens, "a")
+    assert cold_tokens(manager) == {(1, 2), (3, 4), (5, 6)}
     manager.check_invariants()
+
+
+def test_a_prompt_cached_by_others_never_goes_cold() -> None:
+    """A system prompt left by finished requests stays warm when a session on it is deleted."""
+    manager = KVCacheManager(8, 2)
+    manager.release(make_computed(manager, "request", [1, 2, 3, 4]))
+    session = Sequence("s", [1, 2, 3, 4, 5, 6], 0, [], SamplingParams())
+    assert manager.attach_prefix(session) == 4
+    assert manager.reserve(session, 2)
+    session.num_computed = 6
+    manager.commit_full_blocks(session)
+    manager.release(session)
+    manager.mark_cold(session.tokens, "s")
+    assert cold_tokens(manager) == {(5, 6)}
+    manager.check_invariants()
+
+
+def test_a_sibling_with_identical_tokens_keeps_its_blocks_warm() -> None:
+    manager = KVCacheManager(8, 2)
+    parent = make_computed(manager, "p", [1, 2])
+    children = manager.fork(parent, 2, 2, "g")
+    for child in children:
+        child.tokens += [3, 4]
+        assert manager.reserve(child, 2)
+        child.num_computed = 4
+        manager.commit_full_blocks(child)
+    for seq in (parent, *children):
+        manager.release(seq)  # all parked
+    manager.mark_cold(children[0].tokens, children[0].seq_id)
+    assert cold_tokens(manager) == set(), "the other child computed the same block"
+    manager.check_invariants()
+
+
+def test_a_parked_child_keeps_the_prefix_it_was_forked_from() -> None:
+    manager = KVCacheManager(8, 2)
+    parent = make_computed(manager, "p", [1, 2, 3, 4])
+    child = manager.fork(parent, 4, 1, "g")[0]
+    manager.release(child)
+    manager.release(parent)
+    manager.mark_cold(parent.tokens, "p")
+    assert cold_tokens(manager) == set()
+
+
+def test_reattaching_its_own_blocks_keeps_them_private() -> None:
+    manager = KVCacheManager(8, 2)
+    seq = make_computed(manager, "s", [1, 2, 3, 4])
+    manager.release(seq)  # parked
+    assert manager.attach_prefix(seq) == 4
+    manager.release(seq)
+    manager.mark_cold(seq.tokens, "s")
+    assert cold_tokens(manager) == {(1, 2), (3, 4)}

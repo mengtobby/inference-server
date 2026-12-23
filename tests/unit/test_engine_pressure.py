@@ -259,3 +259,15 @@ def test_identical_prompts_are_computed_once_even_with_a_tiny_chunk(model):
         engine.submit(prompt, SamplingParams(max_tokens=1))
     drain(engine)
     assert engine.stats().computed_prefill_tokens == 64
+
+
+def test_a_session_that_goes_idle_can_be_parked_for_a_waiting_prompt(model):
+    """Ending a turn frees nothing but makes the session parkable, so the scheduler looks again."""
+    engine = make_engine(model, blocks=12)
+    _, session = engine.create_session(list(range(1, 17)))
+    drain(engine)
+    engine.generate(session, [], SamplingParams(max_tokens=3))
+    late = engine.submit([i % 199 + 20 for i in range(36)], SamplingParams(max_tokens=1))
+    events = drain(engine)
+    assert len(tokens_of(events, late)) == 1
+    assert engine.stats().parks >= 1

@@ -19,6 +19,7 @@ _COUNTERS = (
     "dedupes",
     "follower_skips",
     "forks",
+    "failed_requests",
 )
 _GAUGES = (
     "running",

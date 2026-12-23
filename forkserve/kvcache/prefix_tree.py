@@ -6,7 +6,11 @@ from dataclasses import dataclass, field
 
 @dataclass(eq=False)
 class PrefixNode:
-    """A sealed block and its exact edge from its parent."""
+    """A sealed block and its exact edge from its parent.
+
+    `owner` is the sequence that sealed it, until any other sequence uses it; then it is None.
+    Only blocks a sequence made and used alone are its private blocks.
+    """
 
     block: int
     tokens: tuple[int, ...]
@@ -14,6 +18,7 @@ class PrefixNode:
     last_access: float
     children: dict[tuple[int, ...], "PrefixNode"] = field(default_factory=dict)
     version: int = 0
+    owner: str | None = None
 
 
 class PrefixTree:
@@ -50,12 +55,17 @@ class PrefixTree:
         heapq.heapify(self._heap)
 
     def insert(
-        self, parent: PrefixNode, tokens: tuple[int, ...], block: int, when: float
+        self,
+        parent: PrefixNode,
+        tokens: tuple[int, ...],
+        block: int,
+        when: float,
+        owner: str | None = None,
     ) -> PrefixNode:
         """Seal a new edge; callers handle an existing edge as a deduplication."""
         if tokens in parent.children or block in self._blocks:
             raise ValueError("duplicate edge or block")
-        node = PrefixNode(block, tokens, parent, when)
+        node = PrefixNode(block, tokens, parent, when, owner=owner)
         parent.children[tokens] = node
         self._blocks[block] = node
         self.update(parent)
@@ -88,6 +98,25 @@ class PrefixTree:
                 self.update(parent)
                 return node.block
         raise RuntimeError("no evictable leaf")
+
+    def remove(self, node: PrefixNode) -> list[int]:
+        """Remove a node and everything below it; return their blocks. All must be cached."""
+        subtree, stack = [], [node]
+        while stack:
+            current = stack.pop()
+            subtree.append(current)
+            stack.extend(current.children.values())
+        if any(n.block not in self._cached for n in subtree):
+            raise ValueError("cannot remove a block that is in use")
+        parent = node.parent
+        if parent is None:
+            raise ValueError("cannot remove the root")
+        del parent.children[node.tokens]
+        for current in subtree:
+            del self._blocks[current.block]
+            self._cached.remove(current.block)
+        self.update(parent)
+        return [current.block for current in subtree]
 
     def node_for_block(self, block: int) -> PrefixNode | None:
         """Find a sealed block in constant time."""

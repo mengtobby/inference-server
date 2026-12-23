@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 import torch
 
 from forkserve.engine.admission import Admission
+from forkserve.engine.containment import Containment
 from forkserve.engine.sequence import SamplingParams, SeqState, Sequence
 from forkserve.engine.sessions import Session, Sessions
 from forkserve.engine.types import (
@@ -46,7 +47,7 @@ class Turn:
 _DEFAULT_CONFIG = EngineConfig()
 
 
-class Engine(Sessions, Admission):
+class Engine(Sessions, Admission, Containment):
     """Serialize all changes to sequences and their cache claims."""
 
     def __init__(
@@ -63,7 +64,7 @@ class Engine(Sessions, Admission):
         self._seqs: dict[str, Sequence] = {}
         self._events: list[Event] = []
         self._steps = self._prefill = self._prompt = self._cached = self._output = 0
-        self._parks = self._forks = self._peak = 0
+        self._parks = self._forks = self._peak = self._failed_requests = 0
         self._old_cows = self._old_evictions = self._old_dedupes = 0
         self._old_preemptions = self._old_followers = 0
         self._last_step: StepTrace | None = None
@@ -126,6 +127,7 @@ class Engine(Sessions, Admission):
             self.kv.release(seq)
         else:
             seq.last_access = self.clock()
+            self.kv.note_change()  # an idle session may now be parked
 
     def cancel(self, request_id: str) -> bool:
         """Cancel all choices belonging to a request at a step boundary."""
@@ -201,29 +203,6 @@ class Engine(Sessions, Admission):
         elif seq.state == SeqState.WAITING:  # a choice that was forked off just now
             self.scheduler.add(seq)
 
-    def _drop_unusable(self, batch: Batch, usable: list[bool], events: list[Event]) -> None:
-        """Fail the requests whose scores are broken and compute everybody else again.
-
-        Broken scores (NaN or infinity) usually mean broken K/V, which other requests may already
-        share. Nothing in the cache can be trusted, so it is emptied. Healthy requests keep their
-        tokens and only lose time.
-        """
-        queued = [*self.scheduler.running, *self.scheduler.waiting]
-        bad = {
-            self._turns[item.seq.seq_id].request_id
-            for item, fine in zip(batch.items, usable, strict=True)
-            if not fine
-        }
-        logging.error("the model produced unusable scores; emptying the cache")
-        for seq in queued:
-            if self._turns[seq.seq_id].request_id in bad:
-                self._finish(seq)
-        self._empty_cache()
-        for seq in queued:
-            if seq.seq_id in self._turns:
-                self.scheduler.add(seq)
-        events.extend(ErrorEvent(rid, "the model produced no usable scores") for rid in sorted(bad))
-
     def _recover(self, error: Exception) -> list[Event]:
         """Drop every request in flight and start with an empty cache.
 
@@ -280,8 +259,12 @@ class Engine(Sessions, Admission):
         logits = self.runner.forward(batch)
         usable = usable_rows(logits)
         if not all(usable):  # checked before anything from this step enters the shared cache
-            self._drop_unusable(batch, usable, events)
-            return
+            kept = self._contain(batch, logits, usable, events)
+            kept_ids = {id(item) for item in kept.items}
+            rows = [i for i, item in enumerate(batch.items) if id(item) in kept_ids]
+            if not kept.items:
+                return
+            batch, logits = kept, logits[rows]
         self.scheduler.on_step_done(batch, [])
         self._record(
             batch, before_kv.cow_copies, before_kv.evictions, before_sched.preemptions, start
@@ -350,6 +333,7 @@ class Engine(Sessions, Admission):
             self._old_dedupes + kv.dedupes,
             self._old_followers + sched.follower_skips,
             self._forks,
+            self._failed_requests,
             self._last_step,
         )
 

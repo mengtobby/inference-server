@@ -123,4 +123,5 @@ class EngineStats:
     dedupes: int
     follower_skips: int
     forks: int
+    failed_requests: int  # failed because the model produced unusable scores
     last_step: StepTrace | None

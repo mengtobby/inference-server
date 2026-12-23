@@ -4,6 +4,7 @@ import pytest
 
 from forkserve.engine.sequence import SamplingParams, SeqState, Sequence
 from forkserve.kvcache.manager import KVCacheManager
+from forkserve.sched.batch import Batch
 from forkserve.sched.scheduler import Scheduler, SchedulerConfig, fits_alone
 
 
@@ -172,3 +173,62 @@ def test_idle_is_reclaimed_before_preemption() -> None:
     finish_step(scheduler, scheduler.schedule())
     assert calls and not idle.block_table
     assert scheduler.stats().preemptions == 0
+
+
+def run_step(scheduler: Scheduler, decoders: list[Sequence]) -> Batch:
+    """One step in which every decoder that finished its tokens gets a new one."""
+    batch = scheduler.schedule()
+    finish_step(scheduler, batch)
+    for item in batch.items:
+        if item.seq in decoders and item.seq.num_computed == len(item.seq.tokens):
+            item.seq.tokens.append(0)
+    return batch
+
+
+@pytest.mark.parametrize(("budget", "most_steps"), [(8, 46), (10, 20)])
+def test_a_prompt_short_of_budget_keeps_moving_once_it_has_waited(
+    budget: int, most_steps: int
+) -> None:
+    """7 decoders leave 1 or 3 tokens a step: a 40-token prompt needs 4 waits plus 40 or 14 steps.
+
+    Before, it waited again after every piece (about 200 steps), and with 3 tokens left it
+    alternated 3 tokens and 1 to stop at block boundaries (about 24 steps).
+    """
+    kv = KVCacheManager(200, 4)
+    scheduler = Scheduler(kv, SchedulerConfig(max_batch_tokens=budget, max_num_seqs=16))
+    decoders = [seq(f"d{i}", [i]) for i in range(7)]
+    for decoder in decoders:
+        scheduler.add(decoder)
+    run_step(scheduler, decoders)
+    prompt = seq("long", list(range(40)))
+    scheduler.add(prompt)
+    steps = 0
+    while prompt.num_computed < 40 and steps < 60:
+        run_step(scheduler, decoders)
+        steps += 1
+    assert prompt.num_computed == 40 and steps <= most_steps, f"took {steps} steps"
+
+
+def test_idle_sessions_are_scanned_again_only_after_something_changes() -> None:
+    calls: list[int] = []
+
+    def reclaim(shortage: int) -> bool:
+        calls.append(shortage)
+        return False
+
+    kv = KVCacheManager(3, 4)  # every block is in use, and nobody crosses a block boundary
+    scheduler = Scheduler(kv, SchedulerConfig(max_batch_tokens=64), reclaim_idle=reclaim)
+    running = seq("r", list(range(5)))
+    other = seq("o", [9])
+    scheduler.add(running)
+    scheduler.add(other)
+    run_step(scheduler, [running, other])
+    scheduler.add(seq("w", list(range(20))))
+    for _ in range(3):
+        run_step(scheduler, [running, other])
+    assert len(calls) == 1, "nothing changed, so one scan is enough"
+    assert scheduler.stats().preemptions == 0
+    scheduler.remove(other)
+    kv.release(other)
+    run_step(scheduler, [running])
+    assert len(calls) == 2, "a released block may let an idle session go"

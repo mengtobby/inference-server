@@ -45,6 +45,9 @@ class KVCacheManager:
         self._copies: list[tuple[int, int, int]] = []
         self._child_serial = itertools.count(1)
         self._cow = self._evictions = self._dedupes = 0
+        # Grows whenever a claim is dropped or the engine reports a change. While it stays the
+        # same, an idle session that could not be parked still cannot be.
+        self.changes = 0
 
     def num_free_blocks(self) -> int:
         """Count blocks available without eviction."""
@@ -70,7 +73,18 @@ class KVCacheManager:
         if node is not None:
             self.tree.set_cached(node, False)
 
+    def note_change(self) -> None:
+        """Something outside this manager may have made an idle session parkable."""
+        self.changes += 1
+
+    @staticmethod
+    def _share(node: PrefixNode, user: str | None) -> None:
+        """A second user makes a block shared, so it is nobody's private block any more."""
+        if node.owner != user:
+            node.owner = None
+
     def _drop(self, block: int) -> None:
+        self.changes += 1
         node = self.tree.node_for_block(block)
         if node is not None:
             self.tree.touch(node, self.clock())
@@ -111,6 +125,7 @@ class KVCacheManager:
         nodes = self._walk(tokens, self.tree.root, 0)
         for node in nodes:
             self._claim(node.block)
+            self._share(node, None)
             self.tree.touch(node, self.clock())
         return [node.block for node in nodes], len(nodes) * self.block_size
 
@@ -136,6 +151,7 @@ class KVCacheManager:
         nodes = self._walk(seq.tokens, parent, seq.num_computed)
         for node in nodes:
             self._claim(node.block)
+            self._share(node, seq.seq_id)
             self.tree.touch(node, self.clock())
             seq.block_table.append(node.block)
         gained = len(nodes) * self.block_size
@@ -226,8 +242,9 @@ class KVCacheManager:
             key = tuple(seq.tokens[index * self.block_size : (index + 1) * self.block_size])
             node = parent.children.get(key)
             if node is None:
-                node = self.tree.insert(parent, key, block, self.clock())
+                node = self.tree.insert(parent, key, block, self.clock(), seq.seq_id)
             elif node.block != block:
+                self._share(node, seq.seq_id)
                 self._claim(node.block)
                 seq.block_table[index] = node.block
                 self._drop(block)
@@ -283,6 +300,7 @@ class KVCacheManager:
             self._claim(block)
             node = self.tree.node_for_block(block)
             if node is not None:
+                self._share(node, None)
                 self.tree.touch(node, self.clock())
         self._register(child)
         return child
@@ -307,20 +325,35 @@ class KVCacheManager:
         seq.num_computed = 0
         self._register(seq)
 
-    def mark_cold(self, tokens: list[int], keep: int = 0) -> None:
-        """Make the unused end of this path the first to be evicted. Call after release.
+    def mark_cold(self, tokens: list[int], owner: str) -> None:
+        """Make `owner`'s private blocks on this path the first to be evicted. Call after release.
 
-        Walks back from the deepest cached block. It stops at a block that is in use, that another
-        path continues from, or that holds any of the first `keep` tokens. A later match makes a
-        cold block normal again.
+        Walks back from the deepest cached block and stops at the first block someone else has
+        used: a fork child, a sibling that computed the same tokens, or a request that matched it.
+        Everything above such a block was used by that someone too. A later match makes a cold
+        block normal again.
         """
         nodes = self._walk(tokens, self.tree.root, 0)
-        first = (keep + self.block_size - 1) // self.block_size
-        for node in reversed(nodes[first:]):
+        for node in reversed(nodes):
             warm_child = any(c.last_access != -math.inf for c in node.children.values())
-            if not self.tree.is_cached(node.block) or warm_child:
+            if node.owner != owner or not self.tree.is_cached(node.block) or warm_child:
                 return
             self.tree.touch(node, -math.inf)
+
+    def discard(self, blocks: set[int]) -> None:
+        """Forget unused blocks whose contents are broken, and every cached block after them.
+
+        Everything that used them must have been released first. Blocks below a removed one can
+        no longer be reached by a match, so they are freed too.
+        """
+        for block in sorted(blocks):
+            if self.refcount(block):
+                raise ValueError("cannot discard a block that is in use")
+            node = self.tree.node_for_block(block)
+            if node is not None:
+                for freed in self.tree.remove(node):
+                    self.allocator.release(freed)
+        self.changes += 1
 
     def num_reclaimable_by_release(self, seq: Sequence) -> int:
         """Count blocks whose final claim belongs to this sequence."""

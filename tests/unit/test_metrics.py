@@ -9,7 +9,7 @@ from forkserve.metrics.trace import TraceWriter
 
 
 def snapshot():
-    return EngineStats(1, 5, 10, 4, 2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, None)
+    return EngineStats(1, 5, 10, 4, 2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0, None)
 
 
 def samples(metrics):

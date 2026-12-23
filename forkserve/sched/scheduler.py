@@ -10,7 +10,7 @@ from forkserve.sched.batch import Batch, ScheduledSeq
 from forkserve.sched.policies import ForkAffinityPolicy, Policy
 
 FOLLOW = -1  # another sequence is computing the same block in this step
-MAX_WITHHELD = 4  # how often a prefill waits for enough budget to finish a block
+MAX_WITHHELD = 4  # steps a prefill waits for enough budget to finish a block, then stops waiting
 
 
 @dataclass(frozen=True)
@@ -61,8 +61,9 @@ class Scheduler:
         self._running: list[Sequence] = []
         self._waiting: list[Sequence] = []
         self._replays: set[str] = set()
-        self._idle_exhausted = False  # nothing left to park, as far as this step knows
-        self._withheld = 0
+        # kv.changes when parking last found nothing to park. Until it moves, nothing can be.
+        self._idle_checked: int | None = None
+        self._withheld: dict[str, int] = {}  # steps each prefill has waited for budget
         self._preemptions = self._followers = self._admitted = self._steps = 0
 
     @property
@@ -88,6 +89,7 @@ class Scheduler:
         # Compare by identity: comparing two sequences field by field would be slow.
         self._running = [s for s in self._running if s is not seq]
         self._waiting = [s for s in self._waiting if s is not seq]
+        self._withheld.pop(seq.seq_id, None)
 
     def preempt(self, seq: Sequence) -> None:
         """Release a running sequence and put it first for recomputation."""
@@ -95,7 +97,6 @@ class Scheduler:
             raise ValueError("sequence is not running")
         self.remove(seq)
         self.kv.release(seq)
-        self._idle_exhausted = False
         seq.state = SeqState.PREEMPTED
         self._waiting.insert(0, seq)
         self._preemptions += 1
@@ -132,15 +133,15 @@ class Scheduler:
         """
         if self.kv.reserve(target, count):
             return True
-        while not self._idle_exhausted:
-            self._idle_exhausted = not self.reclaim_idle(self.kv.shortage(target, count))
+        while self._idle_checked != self.kv.changes:
+            if not self.reclaim_idle(self.kv.shortage(target, count)):
+                self._idle_checked = self.kv.changes
             if self.kv.reserve(target, count):
                 return True
         for holder in reversed(self._waiting.copy()):
             if holder is target or not holder.block_table or holder.seq_id in chosen:
                 continue
-            self.kv.release(holder)
-            self._idle_exhausted = False  # blocks it shared with idle sessions may be free now
+            self.kv.release(holder)  # counts as a change, so idle sessions are looked at again
             if self.kv.reserve(target, count):
                 return True
         while allow_preempt:
@@ -158,21 +159,25 @@ class Scheduler:
         """Tokens to run next. Prefill stops at block boundaries so others can reuse the blocks.
 
         A prefill_chunk smaller than a block is rounded up to one block. Returns 0 when the rest
-        of this step's budget cannot finish a block, since the next step may have more left. After
-        a few such steps it takes the partial block, so a steady crowd of decodes cannot starve it.
+        of this step's budget cannot finish a block, since the next step may have more left. A
+        sequence waits like this for at most MAX_WITHHELD steps in all; after that it takes what
+        is left every step, without stopping at block boundaries, so a steady crowd of decodes
+        cannot starve it. It never waits in the middle of a block, where waiting gains nothing.
         """
         remaining = len(seq.tokens) - seq.next_position
         count = min(remaining, max(self.config.prefill_chunk, self.kv.block_size), budget)
-        if count == remaining:
+        waited = self._withheld.get(seq.seq_id, 0)
+        if count == remaining or waited >= MAX_WITHHELD:
             return count
         end = seq.num_computed + count
         aligned = end - end % self.kv.block_size
         if aligned > seq.num_computed:
             return aligned - seq.num_computed
-        if budget < self.config.max_batch_tokens and self._withheld < MAX_WITHHELD:
-            self._withheld += 1
+        at_boundary = seq.num_computed % self.kv.block_size == 0
+        if budget < self.config.max_batch_tokens and at_boundary and waited < MAX_WITHHELD:
+            self._withheld[seq.seq_id] = waited + 1
             return 0
-        self._withheld = 0
+        self._withheld[seq.seq_id] = MAX_WITHHELD
         return count
 
     def _reserve_chunk(self, seq: Sequence, count: int) -> int:
@@ -211,7 +216,6 @@ class Scheduler:
         """Build one batch; pending writes are protected from all preemption."""
         self._steps += 1
         self._replays.clear()
-        self._idle_exhausted = False
         items: list[ScheduledSeq] = []
         chosen: set[str] = set()
         keys: set[Hashable] = set()

@@ -67,9 +67,10 @@ block up from the tree. Prefix matching is therefore repeated during prefill, no
 
 ### I2. Drop dead branches as soon as they die
 The spec waits for the whole fork group to finish. Tree search prunes branches while their siblings
-live on, so deleting a session marks its private blocks *cold* (evicted first) immediately. The
-part it shares with its parent or children is never marked.
-Requests that merely finish are not cold, because a chat often continues from them.
+live on, so deleting a session marks its private blocks *cold* (evicted first) immediately. A
+block is private while only the session that sealed it has used it: a fork, a sibling that
+computed the same tokens, or a request that matched it makes it shared, and shared blocks are never
+marked. Requests that merely finish are not cold, because a chat often continues from them.
 
 ### I3. Random numbers that survive forks and preemption
 Each random draw is a pure function of `(seed, position)`. There is no generator state to copy on a
@@ -86,6 +87,17 @@ leak one user's context to another.
 ### I6. Reuse the tested model code
 Config, weight loading, RoPE, normalisation and MLP are ported from the author's earlier
 `llm-inference-engine`, where they already matched Hugging Face.
+
+### I7. A request with broken scores fails alone
+NaN or infinity in any K/V a query reads makes that query's own scores broken, and every row's
+scores are checked before its step is committed. So every stored block was proven sound by the row
+that wrote it, and a broken row means this step went wrong for that request. Only that request
+fails; everyone else keeps their cache and this step's work. As a safeguard, the stored K/V the
+broken rows read is checked too: a block holding NaN or infinity is removed from the cache along
+with everything cached after it, and every sequence using it computes it again. What the broken
+rows wrote is zeroed, because a GPU kernel that reads whole blocks would turn a leftover NaN into
+NaN output (zero times NaN is NaN). An exception in a step still empties the whole cache, since
+then nobody knows what was written.
 
 ## Open questions, answered
 
@@ -112,7 +124,8 @@ changing anything else.
 - **Changes to section 09.** Additions only; no signature was removed.
   - `Sequence.next_position` and `Sequence.is_replay` (B2).
   - `slot_mapping` may contain `-1`, meaning "do not write this token's K/V" (B2).
-  - `KVCacheManager.mark_cold(tokens, keep)` (I2) and `attach_prefix(seq)` (I1).
+  - `KVCacheManager.mark_cold(tokens, owner)` (I2), `discard(blocks)` (I7) and
+    `attach_prefix(seq)` (I1).
   - `Scheduler` takes a `reclaim_idle(shortage)` callback (B7).
 - **Changes to section 03 invariants.** 3 and 4 use *sealed* and *cached* (B1, B4), 5 uses
   `num_computed` (B5), and 7 is new (B4).

@@ -21,7 +21,6 @@ class Session:
     ttl: float
     children: list[str]
     children_named: int = 0
-    forked_at: int = 0  # tokens it shares with its parent
 
 
 class Sessions:
@@ -108,7 +107,7 @@ class Sessions:
         for child in children:
             child.state = SeqState.FINISHED
             child.last_access = engine.clock()
-            engine._sessions[child.seq_id] = Session(child, session.ttl, [], forked_at=at)
+            engine._sessions[child.seq_id] = Session(child, session.ttl, [])
             session.children.append(child.seq_id)
         engine._forks += n
         return [child.seq_id for child in children]
@@ -132,10 +131,7 @@ class Sessions:
         if turn is not None:
             engine.cancel(turn.request_id)
         engine.kv.release(seq)
-        # Its parent and children may be parked, so their blocks can look unused. Do not go below
-        # the point where any of them branched off.
-        family = [engine._sessions[name].forked_at for name in session.children]
-        engine.kv.mark_cold(seq.tokens, keep=max([session.forked_at, *family]))
+        engine.kv.mark_cold(seq.tokens, seq.seq_id)
         parent = engine._sessions.get(seq.parent_id or "")
         if parent is not None and session_id in parent.children:
             parent.children.remove(session_id)
