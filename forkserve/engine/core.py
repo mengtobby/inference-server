@@ -125,6 +125,7 @@ class Engine(Sessions, Admission, Containment):
         self._seqs.pop(seq.seq_id)
         if not seq.is_session:
             self.kv.release(seq)
+            self.kv.forget(seq.seq_id)
         else:
             seq.last_access = self.clock()
             self.kv.note_change()  # an idle session may now be parked
@@ -258,6 +259,8 @@ class Engine(Sessions, Admission, Containment):
         self._account(batch)
         logits = self.runner.forward(batch)
         usable = usable_rows(logits)
+        writes = self._writes_finite(batch)
+        usable = [scores and written for scores, written in zip(usable, writes, strict=True)]
         if not all(usable):  # checked before anything from this step enters the shared cache
             kept = self._contain(batch, logits, usable, events)
             kept_ids = {id(item) for item in kept.items}

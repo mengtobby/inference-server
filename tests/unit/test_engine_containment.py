@@ -179,3 +179,82 @@ def test_a_failed_session_turn_leaves_the_session_usable(model, monkeypatch):
     events = drain(engine)
     assert tokens_of(events, turn) == want
     engine.check_invariants()
+
+
+def reference_tokens(model, tokens, count):
+    fresh = make_engine(model)
+    rid = fresh.submit(tokens, SamplingParams(max_tokens=count))
+    return tokens_of(drain(fresh), rid)
+
+
+def turn_results(engine, sessions, append, count):
+    results = []
+    for session in sessions:
+        rid = engine.generate(session, append, SamplingParams(max_tokens=count))
+        events = drain(engine)
+        results.append(None if rid in errors_of(events) else tokens_of(events, rid))
+    return results
+
+
+def test_a_broken_tail_shared_by_a_fork_is_dropped_for_every_holder(model):
+    """The first child to write copies the shared tail; the copy's source must go too."""
+    start = prompt(0, 6)  # one full block and a 2-token tail, shared by everyone after the fork
+    want = reference_tokens(model, start + [9], 2)
+    engine = make_engine(model)
+    _, parent = engine.create_session(start)
+    drain(engine)
+    children = engine.fork(parent, n=3)
+    tail = engine._sessions[parent].seq.block_table[-1]
+    engine.runner.kv_cache[:, tail, 0, 1] = math.nan
+    results = turn_results(engine, [*children, parent], [9], 2)
+    assert results[0] is None, "the first turn reads the broken tail"
+    assert results[1:] == [want] * 3, "after that, everyone computes it again"
+    assert torch.isfinite(engine.runner.kv_cache).all()
+    engine.check_invariants()
+
+
+def test_an_infinite_key_fails_the_request_that_writes_it(model, monkeypatch):
+    """-inf in one key component can get zero weight from its writer's own query, so the writer's
+    scores look fine. The written values themselves must be checked."""
+    start = prompt(0, 5)
+    want = reference_tokens(model, start + [42, 9], 2)
+    engine = make_engine(model)
+    _, session = engine.create_session(start)
+    drain(engine)
+    backend, armed = model.backend.forward, [False]
+
+    def overflow(layer, q, k, v, cache, meta):
+        if armed[0] and layer == 0:
+            k = k.clone()
+            groups = q.shape[1] // k.shape[1]
+            for head in range(k.shape[1]):
+                queries = q[-1, head * groups : (head + 1) * groups]
+                same_sign = ((queries > 0).all(0) | (queries < 0).all(0)).nonzero()
+                dim = int(same_sign[0])
+                k[-1, head, dim] = -math.inf * float(torch.sign(queries[0, dim]))
+        return backend(layer, q, k, v, cache, meta)
+
+    monkeypatch.setattr(model.backend, "forward", overflow)
+    armed[0] = True
+    failed = engine.generate(session, [42], SamplingParams(max_tokens=1))
+    assert errors_of(drain(engine)) == {failed}
+    armed[0] = False
+    assert torch.isfinite(engine.runner.kv_cache).all(), "nothing infinite was stored"
+    children = engine.fork(session, n=2)
+    assert turn_results(engine, children, [9], 2) == [want, want]
+
+
+def test_failed_requests_get_their_error_even_if_cleanup_fails(model, monkeypatch):
+    engine = make_engine(model)
+    _, session = engine.create_session(prompt(0, 8))
+    drain(engine)
+    block = engine._sessions[session].seq.block_table[0]
+    engine.runner.kv_cache[:, block, 0, 1] = math.nan
+
+    def broken_discard(blocks):
+        raise RuntimeError("simulated failure while dropping blocks")
+
+    monkeypatch.setattr(engine.kv, "discard", broken_discard)
+    failed = engine.submit(prompt(0, 8) + [3], SamplingParams(max_tokens=2))
+    events = drain(engine)
+    assert [e.request_id for e in events if isinstance(e, ErrorEvent)] == [failed]

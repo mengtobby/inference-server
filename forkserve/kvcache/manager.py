@@ -48,6 +48,9 @@ class KVCacheManager:
         # Grows whenever a claim is dropped or the engine reports a change. While it stays the
         # same, an idle session that could not be parked still cannot be.
         self.changes = 0
+        # How many leading tokens each sequence has shared through forks. Blocks it seals inside
+        # that prefix are shared from the start, even if a child has not attached them yet.
+        self._forked_upto: dict[str, int] = {}
 
     def num_free_blocks(self) -> int:
         """Count blocks available without eviction."""
@@ -76,6 +79,10 @@ class KVCacheManager:
     def note_change(self) -> None:
         """Something outside this manager may have made an idle session parkable."""
         self.changes += 1
+
+    def forget(self, seq_id: str) -> None:
+        """Drop what is remembered about a sequence that has ended for good."""
+        self._forked_upto.pop(seq_id, None)
 
     @staticmethod
     def _share(node: PrefixNode, user: str | None) -> None:
@@ -237,12 +244,15 @@ class KVCacheManager:
         )
         if parent is None:
             raise RuntimeError("missing sealed predecessor")
+        shared = self._forked_upto.get(seq.seq_id, 0)
         while index < full:
             block = seq.block_table[index]
-            key = tuple(seq.tokens[index * self.block_size : (index + 1) * self.block_size])
+            end = (index + 1) * self.block_size
+            key = tuple(seq.tokens[end - self.block_size : end])
             node = parent.children.get(key)
             if node is None:
-                node = self.tree.insert(parent, key, block, self.clock(), seq.seq_id)
+                owner = None if end <= shared else seq.seq_id
+                node = self.tree.insert(parent, key, block, self.clock(), owner)
             elif node.block != block:
                 self._share(node, seq.seq_id)
                 self._claim(node.block)
@@ -274,6 +284,11 @@ class KVCacheManager:
             raise ValueError("child ids must be n new, distinct names")
         computed = min(at_token, seq.num_computed)
         blocks = seq.block_table[: (computed + self.block_size - 1) // self.block_size]
+        # The children will need the cached blocks of this prefix even if the parent holds none
+        # of them right now (parked, or still computing them).
+        for node in self._walk(seq.tokens[:at_token], self.tree.root, 0):
+            self._share(node, None)
+        self._forked_upto[seq.seq_id] = max(at_token, self._forked_upto.get(seq.seq_id, 0))
         return [self._child(seq, name, at_token, computed, blocks, fork_group_id) for name in ids]
 
     def _child(
@@ -333,12 +348,30 @@ class KVCacheManager:
         Everything above such a block was used by that someone too. A later match makes a cold
         block normal again.
         """
-        nodes = self._walk(tokens, self.tree.root, 0)
-        for node in reversed(nodes):
-            warm_child = any(c.last_access != -math.inf for c in node.children.values())
-            if node.owner != owner or not self.tree.is_cached(node.block) or warm_child:
+        for node in reversed(self._walk(tokens, self.tree.root, 0)):
+            if not self._private(node, owner):
                 return
+            # Branches it left behind (by truncating) are its own and go cold with it.
+            others = [c for c in node.children.values() if not self._chill(c, owner)]
+            if any(c.last_access != -math.inf for c in others):
+                return  # another path continues from here
             self.tree.touch(node, -math.inf)
+
+    def _private(self, node: PrefixNode, owner: str) -> bool:
+        return node.owner == owner and self.tree.is_cached(node.block)
+
+    def _chill(self, top: PrefixNode, owner: str) -> bool:
+        """Mark a whole subtree cold if every block in it is `owner`'s private, unused block."""
+        subtree, stack = [], [top]
+        while stack:
+            node = stack.pop()
+            if not self._private(node, owner):
+                return False
+            subtree.append(node)
+            stack.extend(node.children.values())
+        for node in subtree:
+            self.tree.touch(node, -math.inf)
+        return True
 
     def discard(self, blocks: set[int]) -> None:
         """Forget unused blocks whose contents are broken, and every cached block after them.

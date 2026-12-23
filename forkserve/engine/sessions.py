@@ -132,6 +132,7 @@ class Sessions:
             engine.cancel(turn.request_id)
         engine.kv.release(seq)
         engine.kv.mark_cold(seq.tokens, seq.seq_id)
+        engine.kv.forget(seq.seq_id)
         parent = engine._sessions.get(seq.parent_id or "")
         if parent is not None and session_id in parent.children:
             parent.children.remove(session_id)

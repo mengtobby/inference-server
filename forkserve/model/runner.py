@@ -33,6 +33,7 @@ class ModelRunner:
         self.model = model
         self.kv = kv
         self.debug = os.environ.get("FORKSERVE_DEBUG") == "1"
+        self.last_copies: list[tuple[int, int, int]] = []  # copies made by the latest forward
         cfg = model.config
         self.kv_cache = torch.zeros(
             (cfg.num_layers, kv.num_blocks, 2, kv.block_size, cfg.num_kv_heads, cfg.head_dim),
@@ -46,6 +47,7 @@ class ModelRunner:
         if not batch.items:
             raise ValueError("batch must not be empty")
         copies = self.kv.pending_copies()
+        self.last_copies = copies
         if copies:
             src = [source for source, _, _ in copies]
             dst = [dest for _, dest, _ in copies]

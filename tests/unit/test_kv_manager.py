@@ -196,3 +196,42 @@ def test_reattaching_its_own_blocks_keeps_them_private() -> None:
     manager.release(seq)
     manager.mark_cold(seq.tokens, "s")
     assert cold_tokens(manager) == {(1, 2), (3, 4)}
+
+
+def test_a_child_forked_from_a_parked_parent_keeps_the_prefix_warm() -> None:
+    manager = KVCacheManager(8, 2)
+    parent = make_computed(manager, "p", [1, 2, 3, 4, 5, 6])
+    manager.release(parent)  # parked: it holds no blocks, so the child receives none
+    manager.fork(parent, 6, 1, "g")
+    manager.mark_cold(parent.tokens, "p")
+    assert cold_tokens(manager) == set(), "the child will need these blocks"
+
+
+def test_a_branch_left_behind_by_truncation_does_not_stop_the_marking() -> None:
+    manager = KVCacheManager(8, 2)
+    seq = make_computed(manager, "s", [1, 2, 3, 4, 5, 6])
+    manager.truncate(seq, 2)
+    seq.tokens += [7, 8]
+    assert manager.reserve(seq, 2)
+    seq.num_computed = 4
+    manager.commit_full_blocks(seq)
+    manager.release(seq)
+    manager.mark_cold(seq.tokens, "s")
+    assert cold_tokens(manager) == {(1, 2), (3, 4), (5, 6), (7, 8)}
+    manager.check_invariants()
+
+
+def test_blocks_a_parent_seals_after_a_fork_are_shared_with_the_child() -> None:
+    """Forked mid-prefill: the parent seals the rest of the shared prefix later."""
+    manager = KVCacheManager(8, 2)
+    parent = Sequence("p", [1, 2, 3, 4, 5, 6], 0, [], SamplingParams())
+    assert manager.reserve(parent, 2)
+    parent.num_computed = 2
+    manager.commit_full_blocks(parent)
+    manager.fork(parent, 6, 1, "g")  # the child shares all 6 tokens, of which 2 are computed
+    assert manager.reserve(parent, 4)
+    parent.num_computed = 6
+    manager.commit_full_blocks(parent)
+    manager.release(parent)
+    manager.mark_cold(parent.tokens, "p")
+    assert cold_tokens(manager) == set(), "the child will attach (3, 4) and (5, 6)"

@@ -224,3 +224,55 @@ def test_the_fuzz_really_wrote_nan():
     if len(POISONED) < len(SEEDS):
         pytest.skip("run together with the seeded tests")
     assert sum(POISONED.values()) >= len(SEEDS)
+
+
+class StoredRun(Run):
+    """Stored K/V is also corrupted between steps, as a memory fault would do. Any request that
+    reads it may fail, so outputs are not compared; every request must still end exactly once."""
+
+    def record(self, event):
+        if isinstance(event, ErrorEvent):
+            assert event.message != "internal engine error", "an engine step raised"
+            self.errors[event.request_id] += 1
+        elif isinstance(event, FinishedEvent):
+            self.finals[event.request_id, event.index] += 1
+        elif isinstance(event, TokenEvent):
+            key = (event.request_id, event.index)
+            assert not self.finals[key] and not self.errors[event.request_id], "token after end"
+            if event.finish_reason is not None:
+                self.finals[key] += 1
+
+    def corrupt(self):
+        engine = self.engine
+        held = [seq for seq in engine.kv.live.values() if seq.num_computed]
+        if not held:
+            return
+        seq = self.rng.choice(held)
+        pos = self.rng.randrange(seq.num_computed)
+        block, offset = seq.block_table[pos // engine.kv.block_size], pos % engine.kv.block_size
+        layer = self.rng.randrange(engine.runner.kv_cache.shape[0])
+        value = self.rng.choice([math.nan, math.inf, -math.inf])
+        engine.runner.kv_cache[layer, block, 0, offset, 0, 0] = value
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_corrupted_stored_memory_never_breaks_the_engine(model, monkeypatch, seed):
+    glitch = Glitch(model)
+    monkeypatch.setattr(model.backend, "forward", glitch.forward)
+    run = StoredRun(model, glitch, 5000 + seed, None)
+    for _ in range(80):
+        for _ in range(run.rng.randint(0, 2)):
+            with contextlib.suppress(REJECTED):
+                run.act()
+        if run.rng.random() < 0.1:
+            run.corrupt()
+        run.step(run.engine.scheduler.has_work() and run.rng.random() < 0.05)
+    drain(run.engine, run)
+    for request, (_, _, n) in run.requests.items():
+        if run.errors[request]:
+            assert run.errors[request] == 1
+        else:
+            assert all(run.finals[request, index] == 1 for index in range(n))
+    for session in list(run.engine._sessions):
+        run.engine.delete_session(session)
+    assert run.engine.stats().referenced_blocks == 0 and not run.engine.kv.live
