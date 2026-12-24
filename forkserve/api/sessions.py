@@ -12,17 +12,40 @@ from fastapi.responses import StreamingResponse
 from forkserve.api.bridge import Bridge, invoke, params, stops, tokens
 from forkserve.api.completions import EngineFailedError, events, sse, sse_failure, usage
 from forkserve.api.detokenize import IncrementalDetokenizer
-from forkserve.api.schemas import Fork, SessionCreate, SessionGenerate, Truncate
+from forkserve.api.schemas import Fork, SessionCreate, SessionGenerate, Truncate, Turn
 from forkserve.engine.types import ErrorEvent, SessionReady
 
 router = APIRouter()
 
 
-@router.post("/v1/sessions")
-async def create(request: Request, body: SessionCreate) -> dict[str, Any]:
+def bridge_for(request: Request, turn: Turn | None) -> Bridge:
+    """A bridge that cancels the turn once one of its stop strings appears."""
     bridge = Bridge(request.app.state.owner, request.app.state.metrics)
+    if turn is not None and stops(turn):
+        bridge.stop_decoder = IncrementalDetokenizer(request.app.state.tokenizer, stops(turn))
+    return bridge
+
+
+@router.post("/v1/sessions")
+async def create(request: Request, body: SessionCreate) -> Any:
+    """Read the prompt into a new session and, with `generate`, go on to the first turn.
+
+    The reply waits until the session exists, so a failed prompt still gets an error status
+    and leaves no session. With `generate` the first token comes from that same step.
+    """
+    turn = body.generate
+    bridge = bridge_for(request, turn)
     prompt = tokens(request.app.state.tokenizer, body.prompt)
-    _, sid = await bridge.submit(lambda engine: engine.create_session(prompt, body.ttl_seconds))
+    settings = None if turn is None else params(turn)
+    _, sid = await bridge.submit(
+        lambda engine: engine.create_session(prompt, body.ttl_seconds, params=settings)
+    )
+    ready = await wait_ready(request, bridge, sid)
+    return ready if turn is None else await respond(request, bridge, turn, ready)
+
+
+async def wait_ready(request: Request, bridge: Bridge, sid: str) -> dict[str, Any]:
+    """Wait for the session's prompt, deleting the session if that fails or is abandoned."""
     try:
         event = await bridge.next(request)
         if isinstance(event, ErrorEvent):
@@ -69,16 +92,24 @@ async def truncate(request: Request, session_id: str, body: Truncate) -> dict[st
 
 @router.post("/v1/sessions/{session_id}/generate")
 async def generate(request: Request, session_id: str, body: SessionGenerate) -> Any:
-    bridge = Bridge(request.app.state.owner, request.app.state.metrics)
+    bridge = bridge_for(request, body)
     append = tokens(request.app.state.tokenizer, body.append)
-    if stops(body):
-        bridge.stop_decoder = IncrementalDetokenizer(request.app.state.tokenizer, stops(body))
     await bridge.submit(lambda engine: engine.generate(session_id, append, params(body)))
+    return await respond(request, bridge, body)
+
+
+async def respond(
+    request: Request, bridge: Bridge, body: Turn, ready: dict[str, Any] | None = None
+) -> Any:
+    """Stream or collect one turn. `ready` describes a session created by this request: a
+    stream starts with it, and a collected reply carries its session ID."""
 
     async def output() -> AsyncIterator[str]:
         text = ""
         ids: list[int] = []
         try:
+            if body.stream and ready is not None:
+                yield sse(ready)
             async for item in events(request, bridge, body, 1, session=True):
                 text += item["text"]
                 ids.extend(item["token_ids"])
@@ -95,6 +126,8 @@ async def generate(request: Request, session_id: str, body: SessionGenerate) -> 
                     yield sse(chunk)
                 elif final:
                     chunk.update({"text": text, "token_ids": ids})
+                    if ready is not None:
+                        chunk["session_id"] = ready["session_id"]
                     yield json.dumps(chunk)
             if body.stream:
                 yield "data: [DONE]\n\n"

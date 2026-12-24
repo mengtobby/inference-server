@@ -78,3 +78,43 @@ def test_ttl_parking_and_recovery(checkpoint: Path, monkeypatch: pytest.MonkeyPa
     engine.expire_sessions()
     with pytest.raises(SessionNotFoundError):
         engine.session_info(sid)
+
+
+def test_a_session_can_start_generating_in_the_step_that_reads_its_prompt(
+    checkpoint: Path,
+) -> None:
+    from forkserve.engine.types import SessionReady
+
+    config = EngineConfig(num_blocks=32, block_size=4, debug=True)
+    prompt = [1, 2, 3, 4, 5]
+    separate = build_engine(checkpoint, config)
+    _, sid = separate.create_session(prompt)
+    drain(separate)
+    separate.generate(sid, [], SamplingParams(max_tokens=3))
+    drain(separate)
+
+    engine = build_engine(checkpoint, config)
+    rid, one = engine.create_session(prompt, params=SamplingParams(max_tokens=3))
+    first = engine.step()
+    assert first[0] == SessionReady(rid, one, len(prompt))
+    assert [type(e) for e in first[1:]] == [TokenEvent]
+    events = first + drain(engine)
+    assert sum(isinstance(e, SessionReady) for e in events) == 1
+    generated = [e.token for e in events if isinstance(e, TokenEvent)]
+    assert generated == separate.session_tokens(sid)[len(prompt) :]
+    assert engine.session_tokens(one) == separate.session_tokens(sid)
+    engine.generate(one, [7], SamplingParams(max_tokens=1))
+    drain(engine)
+    assert len(engine.session_tokens(one)) == len(prompt) + 3 + 2
+
+
+def test_starting_a_session_checks_its_settings_before_creating_it(checkpoint: Path) -> None:
+    from forkserve.engine.errors import InvalidRequestError
+
+    engine = build_engine(checkpoint, EngineConfig(num_blocks=32, block_size=4, debug=True))
+    with pytest.raises(InvalidRequestError):
+        engine.create_session([1, 2, 3], params=SamplingParams(max_tokens=10**6))
+    with pytest.raises(InvalidRequestError):
+        engine.create_session([1, 2, 3], params=SamplingParams(temperature=-1.0))
+    assert engine.stats().sessions == 0
+    assert not engine.has_work()

@@ -42,6 +42,7 @@ class Turn:
     output: int = 0  # tokens generated so far
     n: int = 1  # choices still to fork off when the prompt is done
     ready: bool = False  # True for session creation: stop after the prompt
+    announce: bool = False  # session creation that goes on to generate: report it ready first
 
 
 _DEFAULT_CONFIG = EngineConfig()
@@ -100,9 +101,12 @@ class Engine(Sessions, Admission, Containment):
         prompt: int,
         n: int = 1,
         ready: bool = False,
+        announce: bool = False,
     ) -> None:
         # Cached tokens are counted when the turn first runs: it may lose blocks while it waits.
-        self._turns[seq.seq_id] = Turn(rid, index, prompt, cached=0, n=n, ready=ready)
+        self._turns[seq.seq_id] = Turn(
+            rid, index, prompt, cached=0, n=n, ready=ready, announce=announce
+        )
         self._seqs[seq.seq_id] = seq
         self._prompt += prompt
         self.scheduler.add(seq)
@@ -176,8 +180,10 @@ class Engine(Sessions, Admission, Containment):
             seq, turn = item.seq, self._turns[item.seq.seq_id]
             if seq.num_computed != len(seq.tokens):
                 continue  # its prompt is not finished
-            if turn.ready:
+            if turn.ready or turn.announce:
                 events.append(SessionReady(turn.request_id, seq.seq_id, len(seq.tokens)))
+                turn.announce = False
+            if turn.ready:
                 self._finish(seq)
             else:
                 branches = self._branches(seq, turn)

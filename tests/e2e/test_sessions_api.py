@@ -1,5 +1,6 @@
 """Exercise session persistence, forking, and validation."""
 
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -78,3 +79,51 @@ def test_session_lifecycle(tiny_checkpoint: Path) -> None:
         rejected = client.post("/v1/sessions", json={"prompt": "hello"})
         assert rejected.status_code == 503
         assert "error" in rejected.json()
+
+
+def stream_events(text: str) -> list[dict[str, object]]:
+    lines = [line[6:] for line in text.splitlines() if line.startswith("data: ")]
+    assert lines[-1] == "[DONE]"
+    return [json.loads(line) for line in lines[:-1]]
+
+
+def test_creating_a_session_can_also_generate(tiny_checkpoint: Path) -> None:
+    with client_at(tiny_checkpoint) as client:
+        sid = client.post("/v1/sessions", json={"prompt": "hello"}).json()["session_id"]
+        expected = client.post(f"/v1/sessions/{sid}/generate", json={"max_tokens": 3}).json()
+
+        made = client.post("/v1/sessions", json={"prompt": "hello", "generate": {"max_tokens": 3}})
+        assert made.status_code == 200, made.text
+        result = made.json()
+        assert result["token_ids"] == expected["token_ids"]
+        assert result["num_tokens"] == expected["num_tokens"]
+        assert result["finish_reason"] == "length"
+        info = client.get(f"/v1/sessions/{result['session_id']}").json()
+        assert info["length"] == expected["num_tokens"]
+
+        streamed = client.post(
+            "/v1/sessions",
+            json={"prompt": "hello", "generate": {"max_tokens": 3, "stream": True}},
+        )
+        assert streamed.status_code == 200, streamed.text
+        events = stream_events(streamed.text)
+        prompt = len(client.app.state.tokenizer.encode("hello"))
+        assert set(events[0]) == {"session_id", "num_tokens"}
+        assert events[0]["num_tokens"] == prompt
+        ids = [token for event in events[1:] for token in event["token_ids"]]
+        assert ids == expected["token_ids"]
+        assert events[-1]["num_tokens"] == expected["num_tokens"]
+        assert client.get(f"/v1/sessions/{events[0]['session_id']}").status_code == 200
+
+
+def test_a_rejected_create_and_generate_leaves_no_session(tiny_checkpoint: Path) -> None:
+    with client_at(tiny_checkpoint) as client:
+        for settings in ({"max_tokens": 0}, {"ignore_eos": True}, {"append": "x"}, {"n": 2}):
+            response = client.post("/v1/sessions", json={"prompt": "hello", "generate": settings})
+            assert response.status_code == 400, settings
+        too_long = client.post(
+            "/v1/sessions", json={"prompt": "hello", "generate": {"max_tokens": 131072}}
+        )
+        assert too_long.status_code == 400
+        stats = client.app.state.owner.call(lambda engine: engine.stats()).result(timeout=10)
+        assert stats.sessions == 0

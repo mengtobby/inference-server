@@ -28,12 +28,14 @@ curl -s localhost:8000/v1/sessions -d '{"prompt": "You are a careful agent."}'
 curl -s localhost:8000/v1/sessions/SID/generate -d '{"append": " Plan:", "max_tokens": 32}'
 curl -s localhost:8000/v1/sessions/SID/fork -d '{"n": 3}'
 curl -s localhost:8000/v1/sessions/CHILD/generate -d '{"append": " Option A:", "max_tokens": 32}'
+# Or create a session and generate its first turn in one call.
+curl -s localhost:8000/v1/sessions -d '{"prompt": "Hi.", "generate": {"max_tokens": 32}}'
 ```
 
 | Endpoint | What it does |
 | --- | --- |
 | `POST /v1/completions`, `POST /v1/chat/completions` | OpenAI-compatible subset, streaming with SSE |
-| `POST /v1/sessions` | Create a session from a prompt (text or token IDs) |
+| `POST /v1/sessions` | Create a session from a prompt (text or token IDs); with `generate`, also run its first turn |
 | `POST /v1/sessions/{id}/generate` | Append tokens, then generate; the session keeps everything |
 | `POST /v1/sessions/{id}/fork` | `n` children sharing the parent's cache, optionally `at_token` |
 | `POST /v1/sessions/{id}/truncate` | Cut the session back to `to_token` |
@@ -42,6 +44,12 @@ curl -s localhost:8000/v1/sessions/CHILD/generate -d '{"append": " Option A:", "
 
 Tokens appended by a turn stay in the session even if that turn is cancelled or fails; read the
 session with `GET` to see exactly what it holds.
+
+`generate` takes the settings of a generate call except `append`. Its first token comes from the
+step that reads the prompt, so it doesn't wait for a second request. The reply comes once the
+session exists: if the prompt fails, the call returns an error and leaves no session. A plain reply
+adds `session_id` to the generate result. A stream starts with `{"session_id", "num_tokens"}` and
+then sends the same chunks as a streamed generate call.
 
 ## Checks
 

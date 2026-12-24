@@ -75,7 +75,11 @@ class Chaos:
         elif choice < 0.4:
             prompt = rng.choice(self.prefixes) + self.tokens(0, 4)
             ttl = rng.choice([20, 600])
-            self.sessions.append(engine.create_session(prompt, ttl_seconds=ttl)[1])
+            params = self.params() if rng.random() < 0.5 else None  # also start a turn
+            rid, name = engine.create_session(prompt, ttl_seconds=ttl, params=params)
+            if params is not None:
+                self.requests[rid] = prompt, params, 1
+            self.sessions.append(name)
         elif self.sessions:
             self.act_on_session(rng.choice(self.sessions), choice)
 

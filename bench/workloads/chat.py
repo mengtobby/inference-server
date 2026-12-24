@@ -10,11 +10,8 @@ from bench.workloads.common import gather_all, tokens
 
 async def request(client: Client, prompt: list[int], count: int, limit: asyncio.Semaphore) -> None:
     async with limit:
-        branch = await client.create(prompt)
-        try:
-            await client.generate(branch, [], count)
-        finally:
-            await client.delete(branch)
+        branch, _ = await client.start(prompt, count)
+        await client.delete(branch)
 
 
 async def run(client: Client, config: dict[str, Any], seed: int) -> int:

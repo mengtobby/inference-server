@@ -42,15 +42,28 @@ class Chat(Sampling):
     n: int = Field(default=1, ge=1, le=64)
 
 
+class Turn(Sampling):
+    """Sampling for one session turn: greedy unless asked otherwise."""
+
+    temperature: float = Field(default=0.0, ge=0, le=2)
+    ignore_eos: Literal[False] = False
+
+
+class FirstTurn(Turn):
+    """A turn started with the session. Unknown fields are refused, so a stray `append` or
+    `n` is not silently dropped."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
 class SessionCreate(Body):
     prompt: Prompt
     ttl_seconds: float = Field(default=600, gt=0, le=31536000)
+    generate: FirstTurn | None = None
 
 
-class SessionGenerate(Sampling):
+class SessionGenerate(Turn):
     append: Prompt = ""
-    temperature: float = Field(default=0.0, ge=0, le=2)
-    ignore_eos: Literal[False] = False
 
 
 class Fork(Body):

@@ -20,6 +20,10 @@ class FakeClient:
         self.calls.append(("create", tokens.copy()))
         return Branch(tokens.copy())
 
+    async def start(self, tokens, count):
+        branch = await self.create(tokens)
+        return branch, await self.generate(branch, [], count)
+
     async def fork(self, parent, count, at=None):
         point = len(parent.tokens) if at is None else at
         self.calls.append(("fork", count, point))

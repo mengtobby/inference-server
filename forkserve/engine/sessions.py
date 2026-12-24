@@ -39,8 +39,14 @@ class Sessions:
         prompt: list[int],
         ttl_seconds: float = 600.0,
         request_id: str | None = None,
+        params: SamplingParams | None = None,
     ) -> tuple[str, str]:
-        """Queue a session prefill and return its request and session IDs."""
+        """Queue a session prefill and return its request and session IDs.
+
+        With `params` the same request then generates, as `generate` would, and its first token
+        comes out of the step that reads the last of the prompt. The session is reported ready
+        before that token.
+        """
         engine = cast("Engine", self)
         if (
             not isinstance(ttl_seconds, (int, float))
@@ -49,16 +55,23 @@ class Sessions:
         ):
             raise InvalidRequestError("ttl_seconds must be positive and finite")
         engine._validate_tokens(prompt, False)
-        engine._validate_length(len(prompt))
+        copied = None if params is None else engine._params(params)
+        engine._validate_length(len(prompt) + (0 if copied is None else copied.max_tokens))
         engine._capacity()
         engine._session_capacity(1)
         rid = engine._request_id(request_id)
         sid = engine._id("s")
         seq = Sequence(
-            sid, prompt.copy(), 0, [], SamplingParams(), is_session=True, last_access=engine.clock()
+            sid,
+            prompt.copy(),
+            0,
+            [],
+            copied or SamplingParams(),
+            is_session=True,
+            last_access=engine.clock(),
         )
         engine._sessions[sid] = Session(seq, float(ttl_seconds), [])
-        engine._start(seq, rid, 0, len(prompt), ready=True)
+        engine._start(seq, rid, 0, len(prompt), ready=copied is None, announce=copied is not None)
         return rid, sid
 
     def generate(
