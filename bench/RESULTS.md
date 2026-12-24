@@ -43,17 +43,27 @@ whose tokens equal the first system's. Each figure is the median over repeats, w
 Sampled outputs match across systems because each sample's random numbers depend only on its seed
 and position, not on batching.
 
-## Chat (W1): 6 unrelated 512-token prompts, 4 at a time, 3 repeats
+## Chat (W1): 6 unrelated 512-token prompts, 4 at a time, 7 repeats
 
-| System | Output tokens/s | Prefill tokens | Ratio | Same output |
-| --- | ---: | ---: | ---: | ---: |
-| forkserve | 1.99 (1.62–3.10) | 3072 | 0.73× | 18/18 |
-| forkserve-nofork | 2.38 (2.30–3.09) | 3072 | 0.87× | 18/18 |
-| forkserve-noprefix | 2.73 (1.90–3.11) | 3072 | 1.00× | 18/18 |
+Measured on 2026-12-23 at commit 55f9f4f, where session mode creates each session and generates in
+one call. The other sections are still from 05e5f8b.
 
-Nothing is shared here, so there is no work to save. The session API looks slower (median time to
-first token 14.1 s against 8.6 s), but the ranges overlap and the cause has not been investigated.
-Each session request is two HTTP calls (create, then generate) instead of one.
+| System | Output tokens/s | Prefill tokens | Ratio | Same output | TTFT p50 | ITL p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| forkserve | 2.75 (2.11–3.31) | 3072 | 1.06× | 42/42 | 7.1 s (5.9–9.8) | 5.1 s (4.1–6.5) |
+| forkserve-nofork | 2.77 (2.43–3.76) | 3072 | 1.07× | 42/42 | 7.1 s (5.3–8.7) | 5.0 s (3.6–6.2) |
+| forkserve-noprefix | 2.59 (2.16–3.00) | 3072 | 1.00× | 42/42 | 8.0 s (6.7–9.2) | 5.6 s (4.8–6.2) |
+
+Nothing is shared here, so there is no work to save, and the three systems are now within noise of
+each other. Before 55f9f4f a session took two calls, create and then generate, and the median time
+to first token was 14.1 s against 8.6 s (3 repeats at 05e5f8b). The cause: requests arrive a few
+milliseconds apart, so the engine was usually in the middle of a step that read several other
+prompts, about 4–5 s on this CPU, when the generate call arrived. A step cannot be interrupted, so
+the call waited for that step to end. A one-shot request gets its first token from the step that
+reads its prompt. Creating and generating in one call now does the same.
+
+The ITL p99 of about 5 s in every system has the same root: a token that is due while a long
+prefill step runs waits for the whole step.
 
 ## What these numbers do and don't show
 
