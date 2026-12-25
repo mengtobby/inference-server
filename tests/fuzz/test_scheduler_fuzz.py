@@ -9,11 +9,12 @@ from forkserve.kvcache.manager import KVCacheManager
 from forkserve.sched.scheduler import Scheduler, SchedulerConfig
 
 
-@pytest.mark.parametrize("seed", range(5))
+@pytest.mark.parametrize("seed", range(10))
 def test_scheduler_random_workload(seed: int) -> None:
     rng = random.Random(seed)
     kv = KVCacheManager(12, 4)
-    scheduler = Scheduler(kv, SchedulerConfig(12, 4, 8))
+    cap = None if seed < 5 else rng.choice([1, 4, 6])  # also cap prompts while decoding
+    scheduler = Scheduler(kv, SchedulerConfig(12, 4, 8, prefill_budget_while_decoding=cap))
     goals: dict[str, int] = {}
     counter = 0
     for step in range(2000):

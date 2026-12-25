@@ -63,7 +63,34 @@ the call waited for that step to end. A one-shot request gets its first token fr
 reads its prompt. Creating and generating in one call now does the same.
 
 The ITL p99 of about 5 s in every system has the same root: a token that is due while a long
-prefill step runs waits for the whole step.
+prefill step runs waits for the whole step. The next section measures that cost.
+
+## What one step of prompt work costs a running generation
+
+`python -m bench.step_cost --output bench/results/cpu-step-cost.json` (defaults: 4 decoding
+sequences with 512-token contexts, then new 512-token prompts read in slices of each size).
+Medians over at least 8 steps, measured on 2026-12-24.
+
+| Prompt tokens per step | Decode-only step | Step with prompt tokens | Extra per prompt token |
+| ---: | ---: | ---: | ---: |
+| 32 | 0.79 s | 1.48 s | 22 ms |
+| 64 | 0.66 s | 1.57 s | 14 ms |
+| 128 | 0.44 s | 2.06 s | 13 ms |
+| 256 | 0.52 s | 3.05 s | 10 ms |
+| 512 | 0.47 s | 5.11 s | 9 ms |
+
+A 512-token slice makes a 5.1 s step, the pause seen in the chat results. Smaller slices make
+shorter pauses, but each prompt token costs more, so prompts take longer to read. The 16-token
+row is left out: decode-only steps took 4.1 s during it instead of about 0.5 s, so other load on
+the machine dominated. A game and file sync were using about 4 of the 8 cores, and memory was
+nearly full.
+
+On this CPU no prompt work rides along for free. Even 32 tokens almost double a step, so a
+scheduler can't meet the spec's goal here (p99 inter-token latency at most 25% worse with fork
+load) unless it delays prompts much more. `--prefill-budget-while-decoding N` caps the prompt
+tokens of a step that also decodes. It is off by default until the trade-off is measured end to
+end. A first sweep with the fork-load workload and chat was too noisy for that because of the
+same outside load, so it is not reported.
 
 ## What these numbers do and don't show
 
@@ -76,5 +103,5 @@ prefill step runs waits for the whole step.
 - The laptop had other load (OneDrive sync used about one core), and all systems slowed together in
   some repeats; that is why the ranges are wide.
 - On a GPU, prompt processing is much cheaper relative to decoding, so the ratios would differ.
-  Comparisons with vLLM and SGLang, and the p99 inter-token latency goal under fork load, were not
-  measured.
+  Comparisons with vLLM and SGLang were not measured. The p99 inter-token latency goal under fork
+  load has a workload (`cpu-fork-load.json`) but no clean end-to-end result yet.

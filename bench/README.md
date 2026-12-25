@@ -38,3 +38,18 @@ generation; each one gets its own seed, derived from its position in the workloa
 stores outputs under the same position ("0.2:1" is the second turn of the third fork of the first
 prompt), so systems can be compared output by output. The report's "Same output" column does that
 against the first system in the file.
+
+The fork-load workload (`cpu-fork-load.json`, and `cpu-fork-load-base.json` without the forks)
+measures the spec's latency goal: p99 inter-token latency should get no more than 25% worse when
+fork load is added. `streams` generations decode `stream_tokens` each, and only they are measured;
+their prompts are all read before any of them starts. With `fork_load`, a second client keeps
+forking a parent session `branching` ways beside them, and each child adds `tool_tokens` and
+generates `output_tokens`. The goal compares `itl_p99` between the two result files.
+
+A config's `scheduler` object (`max_batch_tokens`, `prefill_chunk`,
+`prefill_budget_while_decoding`) is passed to local servers as flags. To try a value without
+editing the config, add `--scheduler NAME=VALUE`; the value used is saved in the result file.
+
+`python -m bench.step_cost --output FILE` times single engine steps on the real model: a few
+decodes alone, and with prompt tokens added in slices of each size. It shows what one step of
+prompt work costs every running generation.

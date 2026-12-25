@@ -43,10 +43,15 @@ class Client:
         if mode not in ("sessions", "resend"):
             raise ValueError("mode must be sessions or resend")
         self.http = httpx.AsyncClient(base_url=base_url, timeout=120)
+        self.base_url = base_url
         self.mode, self.model = mode, model
         self.temperature = temperature
         self.measurements = Measurements()
         self._roots = 0
+
+    def sibling(self) -> "Client":
+        """A client for background load on the same server, measured apart from this one."""
+        return Client(self.base_url, self.mode, self.model, self.temperature)
 
     async def close(self) -> None:
         await self.http.aclose()

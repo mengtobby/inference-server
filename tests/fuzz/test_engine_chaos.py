@@ -40,7 +40,11 @@ class Chaos:
         self.model, self.now = model, 0.0
         block_size = rng.choice([1, 2, 4])
         limits = SchedulerConfig(
-            rng.choice([6, 24]), rng.choice([2, 6]), rng.choice([3, 8]), rng.random() < 0.8
+            rng.choice([6, 24]),
+            rng.choice([2, 6]),
+            rng.choice([3, 8]),
+            rng.random() < 0.8,
+            rng.choice([None, None, 1, 4]),
         )
         config = EngineConfig(
             40 // block_size + rng.randint(1, 8),

@@ -15,16 +15,25 @@ MAX_WITHHELD = 4  # steps a prefill waits for enough budget to finish a block, t
 
 @dataclass(frozen=True)
 class SchedulerConfig:
-    """Bound each batch and each prefill so decodes can make progress."""
+    """Bound each batch and each prefill so decodes can make progress.
+
+    `prefill_budget_while_decoding` caps the prompt tokens of a step that also decodes, so a
+    running generation never waits long for its next token; None means no cap beyond
+    `max_batch_tokens`. A step with nothing to decode is not capped, since nobody waits on it.
+    """
 
     max_batch_tokens: int = 8192
     max_num_seqs: int = 256
     prefill_chunk: int = 512
     dedupe_inflight: bool = True
+    prefill_budget_while_decoding: int | None = None
 
     def __post_init__(self) -> None:
         if min(self.max_batch_tokens, self.max_num_seqs, self.prefill_chunk) <= 0:
             raise ValueError("scheduler limits must be positive")
+        cap = self.prefill_budget_while_decoding
+        if cap is not None and cap <= 0:
+            raise ValueError("prefill_budget_while_decoding must be positive")
 
 
 @dataclass(frozen=True)
@@ -229,6 +238,7 @@ class Scheduler:
             if self._make_room(seq, 1, chosen, True):
                 self._append(items, chosen, seq, 1)
                 budget -= 1
+        budget = self._prompt_budget(budget, decoding=bool(items))
         for seq in self._running.copy():
             if budget == 0 or len(items) == self.config.max_num_seqs:
                 break
@@ -242,6 +252,14 @@ class Scheduler:
         if not items and self.has_work():
             self._force_progress(items, chosen)
         return Batch(items, sum(item.num_tokens for item in items))
+
+    def _prompt_budget(self, budget: int, decoding: bool) -> int:
+        """Prompt tokens this step may take. A cap below one block is rounded up to a block,
+        since a prompt stops at block boundaries and could not use less."""
+        cap = self.config.prefill_budget_while_decoding
+        if cap is None or not decoding:
+            return budget
+        return min(budget, max(cap, self.kv.block_size))
 
     def _start(self, seq: Sequence) -> None:
         self._waiting = [s for s in self._waiting if s is not seq]

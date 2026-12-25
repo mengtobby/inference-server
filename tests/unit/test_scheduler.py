@@ -232,3 +232,42 @@ def test_idle_sessions_are_scanned_again_only_after_something_changes() -> None:
     kv.release(other)
     run_step(scheduler, [running])
     assert len(calls) == 2, "a released block may let an idle session go"
+
+
+def decode_ready(scheduler: Scheduler, sequence: Sequence) -> None:
+    """Run `sequence`'s prompt, then give it one new token to decode."""
+    scheduler.add(sequence)
+    while sequence.num_computed < len(sequence.tokens):
+        finish_step(scheduler, scheduler.schedule())
+    sequence.tokens.append(99)
+
+
+def test_prompts_take_a_smaller_budget_while_anything_decodes() -> None:
+    config = SchedulerConfig(64, 8, 32, prefill_budget_while_decoding=8)
+    scheduler = Scheduler(KVCacheManager(64, 4), config)
+    first = seq("first", list(range(32)))
+    scheduler.add(first)
+    batch = scheduler.schedule()
+    assert [item.num_tokens for item in batch.items] == [32], "nobody decodes: no cap"
+    finish_step(scheduler, batch)
+    first.tokens.append(99)
+    prompts = [
+        seq(name, list(range(start, start + 32))) for name, start in (("a", 100), ("b", 200))
+    ]
+    for prompt in prompts:
+        scheduler.add(prompt)
+    steps = 0
+    while any(prompt.num_computed < len(prompt.tokens) for prompt in prompts):
+        batch = scheduler.schedule()
+        decodes = [item for item in batch.items if item.seq is first]
+        assert len(decodes) == 1 and decodes[0].num_tokens == 1, "the decode runs every step"
+        assert sum(item.num_tokens for item in batch.items if item.is_prefill) <= 8
+        finish_step(scheduler, batch)
+        first.tokens.append(99)
+        steps += 1
+    assert steps == 8, "the budget is used in full"
+
+
+def test_the_decoding_budget_must_be_positive() -> None:
+    with pytest.raises(ValueError):
+        SchedulerConfig(prefill_budget_while_decoding=0)

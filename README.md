@@ -18,7 +18,14 @@ pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -e . --group dev
 python -m forkserve                      # downloads Qwen2.5-0.5B-Instruct on first use
 python -m forkserve --model-dir PATH     # or use a local copy
+python -m forkserve --prefill-budget-while-decoding 256   # shorter pauses, slower prompts
 ```
+
+A step that reads a long prompt makes every running generation wait for it. With
+`--prefill-budget-while-decoding N`, a step that also decodes takes at most N prompt tokens, so
+those pauses are shorter but prompts take more steps to read. It is off by default: on the CPU
+the right value is still to be measured (see [bench/RESULTS.md](bench/RESULTS.md)).
+`--max-batch-tokens` and `--prefill-chunk` set the other step limits.
 
 The server listens on 127.0.0.1:8000. It has no authentication, so keep it on loopback.
 

@@ -9,12 +9,21 @@ import pytest
 from bench.client import Branch
 from bench.report import render
 from bench.run_bench import WORKLOADS, percentile, server, validate, wait_ready
-from bench.workloads import agent, best_of_n, chat, tree
+from bench.workloads import agent, best_of_n, chat, fork_load, tree
 
 
 class FakeClient:
     def __init__(self):
         self.calls = []
+        self.siblings = []
+
+    def sibling(self):
+        client = type(self)()
+        self.siblings.append(client)
+        return client
+
+    async def close(self):
+        pass
 
     async def create(self, tokens):
         self.calls.append(("create", tokens.copy()))
@@ -231,3 +240,77 @@ def test_startup_failure_shows_the_servers_error(tmp_path):
         pytest.raises(RuntimeError, match="(?s)exited with status .*missing"),
     ):
         asyncio.run(wait_ready(url, process, log))
+
+
+def test_scheduler_settings_reach_the_server_command():
+    from bench.run_bench import server_command
+
+    config = {"scheduler": {"prefill_budget_while_decoding": 64, "prefill_chunk": 256}}
+    command = server_command(config, "forkserve", 9000)
+    assert command[command.index("--prefill-budget-while-decoding") + 1] == "64"
+    assert command[command.index("--prefill-chunk") + 1] == "256"
+    assert "--max-batch-tokens" not in command
+    assert "--prefill-chunk" not in server_command({}, "forkserve", 9000)
+
+
+@pytest.mark.parametrize(
+    "scheduler", [{"prefill_chunk": 0}, {"unknown": 1}, {"max_batch_tokens": "8"}, []]
+)
+def test_bad_scheduler_settings_are_rejected(scheduler):
+    config = {"workload": "chat", "prefix_length": 4, "vocab_size": 8, "output_tokens": 1}
+    with pytest.raises(ValueError, match="scheduler"):
+        validate(config | {"requests": 1, "scheduler": scheduler})
+
+
+FORK_LOAD = {
+    "prefix_length": 16,
+    "vocab_size": 32,
+    "output_tokens": 2,
+    "streams": 3,
+    "stream_tokens": 5,
+    "branching": 2,
+    "tool_tokens": 3,
+}
+
+
+@pytest.mark.parametrize("load", [False, True])
+def test_fork_load_measures_only_the_streams(load):
+    client = FakeClient()
+    asyncio.run(fork_load.run(client, FORK_LOAD | {"fork_load": load}, 7))
+    generated = [call for call in client.calls if call[0] == "generate"]
+    assert [call[3] for call in generated] == [5, 5, 5]
+    assert not any(call[0] == "fork" for call in client.calls)
+    (background,) = client.siblings
+    forks = [call for call in background.calls if call[0] == "fork"]
+    assert bool(forks) == load
+    children = [call for call in background.calls if call[0] == "generate" and call[3] == 2]
+    assert len(children) == 2 * len(forks)
+    assert all(len(call[2]) == 3 for call in children), "each child adds a tool result"
+    deleted = sum(call[0] == "delete" for call in background.calls)
+    assert deleted == len(children) + 1 + 3, "every child, the parent and each warm-up go"
+    created = [call for call in client.calls if call[0] == "create"]
+    first_generate = next(i for i, call in enumerate(client.calls) if call[0] == "generate")
+    assert len(created) == 3 and client.calls.index(created[-1]) < first_generate, (
+        "every stream's prompt is read before any stream generates"
+    )
+    assert sum(call[0] == "delete" for call in client.calls) == 3
+
+
+def test_fork_load_streams_are_deterministic():
+    first, second = FakeClient(), FakeClient()
+    config = FORK_LOAD | {"fork_load": True}
+    asyncio.run(fork_load.run(first, config, 7))
+    asyncio.run(fork_load.run(second, config, 7))
+    assert first.calls == second.calls
+
+
+def test_scheduler_overrides_make_a_new_config():
+    from bench.run_bench import with_scheduler
+
+    config = {"workload": "chat", "scheduler": {"prefill_chunk": 256}}
+    changed = with_scheduler(config, ["prefill_budget_while_decoding=64"])
+    assert changed["scheduler"] == {"prefill_chunk": 256, "prefill_budget_while_decoding": 64}
+    assert config["scheduler"] == {"prefill_chunk": 256}
+    assert with_scheduler({"workload": "chat"}, []) == {"workload": "chat"}
+    with pytest.raises(ValueError):
+        with_scheduler(config, ["prefill_chunk"])

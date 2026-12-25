@@ -17,11 +17,22 @@ import httpx
 
 from bench.client import Client
 from bench.environment import environment
-from bench.workloads import agent, best_of_n, chat, tree
+from bench.workloads import agent, best_of_n, chat, fork_load, tree
 
 SYSTEMS = ("forkserve", "forkserve-nofork", "forkserve-noprefix")
 LOG_TAIL = 2000
-WORKLOADS = {"chat": chat.run, "agent": agent.run, "tree": tree.run, "best_of_n": best_of_n.run}
+SCHEDULER_FLAGS = {
+    "max_batch_tokens": "--max-batch-tokens",
+    "prefill_chunk": "--prefill-chunk",
+    "prefill_budget_while_decoding": "--prefill-budget-while-decoding",
+}
+WORKLOADS = {
+    "chat": chat.run,
+    "agent": agent.run,
+    "tree": tree.run,
+    "best_of_n": best_of_n.run,
+    "fork_load": fork_load.run,
+}
 
 
 def percentile(values: list[float], percent: float) -> float | None:
@@ -130,6 +141,22 @@ def server(
     """Stop every process this context starts, including after startup failures."""
     chosen_port = port()
     url = f"http://127.0.0.1:{chosen_port}"
+    command = server_command(config, system, chosen_port)
+    with log.open("wb") as errors:
+        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=errors)
+    try:
+        yield url, process
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def server_command(config: dict[str, Any], system: str, chosen_port: int) -> list[str]:
+    """The command that starts one local system with the config's settings."""
     command = [
         sys.executable,
         "-m",
@@ -144,17 +171,20 @@ def server(
         command += ["--model-dir", config["model_dir"]]
     if system == "forkserve-noprefix":
         command.append("--no-prefix-cache")
-    with log.open("wb") as errors:
-        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=errors)
-    try:
-        yield url, process
-    finally:
-        process.terminate()
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+    for key, value in config.get("scheduler", {}).items():
+        command += [SCHEDULER_FLAGS[key], str(value)]
+    return command
+
+
+def validate_scheduler(settings: object) -> None:
+    """Scheduler settings must be known names with positive integer values."""
+    if not isinstance(settings, dict):
+        raise ValueError("scheduler must be an object")
+    for key, value in settings.items():
+        if key not in SCHEDULER_FLAGS:
+            raise ValueError(f"unknown scheduler setting {key}")
+        if type(value) is not int or value < 1:
+            raise ValueError(f"scheduler setting {key} must be a positive integer")
 
 
 def validate(config: dict[str, Any]) -> None:
@@ -167,11 +197,13 @@ def validate(config: dict[str, Any]) -> None:
         "agent": ("agents", "steps"),
         "tree": ("branching", "keep", "trees"),
         "best_of_n": ("requests", "samples"),
+        "fork_load": ("streams", "stream_tokens", "branching"),
     }[workload]
     for key in ("prefix_length", "vocab_size", "output_tokens", "repeats", *required):
         value = config.get(key, 3 if key == "repeats" else None)
         if type(value) is not int or value < 1:
             raise ValueError(f"{key} must be a positive integer")
+    validate_scheduler(config.get("scheduler", {}))
     if type(config.get("seed", 0)) is not int:
         raise ValueError("seed must be an integer")
     if type(config.get("concurrency", 64)) is not int or config.get("concurrency", 64) < 1:
@@ -189,16 +221,19 @@ def validate(config: dict[str, Any]) -> None:
             raise ValueError("branching exceeds server or vocabulary limits")
         if offset >= config["prefix_length"]:
             raise ValueError("fork_offset must be less than prefix_length")
+    tool_tokens = config.get("tool_tokens")
+    if workload in ("agent", "fork_load") and (type(tool_tokens) is not int or tool_tokens < 0):
+        raise ValueError("tool_tokens must be a nonnegative integer")
+    if workload == "fork_load" and type(config.get("fork_load")) is not bool:
+        raise ValueError("fork_load must be true or false")
     if workload == "agent":
-        if type(config.get("tool_tokens")) is not int or config["tool_tokens"] < 0:
-            raise ValueError("tool_tokens must be a nonnegative integer")
         wait = config.get("tool_wait", 0)
         pair = wait if isinstance(wait, list) else [wait, wait]
         if len(pair) != 2 or any(type(value) not in (int, float) for value in pair):
             raise ValueError("tool_wait must be a number or a [low, high] pair")
         if not 0 <= pair[0] <= pair[1]:
             raise ValueError("tool_wait must be nonnegative and ordered")
-    if config.get("agents", 1) > 64 or config.get("samples", 1) > 64:
+    if max(config.get(key, 1) for key in ("agents", "samples", "branching")) > 64:
         raise ValueError("fork count exceeds server limit")
 
 
@@ -261,14 +296,32 @@ async def run(
     }
 
 
+def with_scheduler(config: dict[str, Any], overrides: list[str]) -> dict[str, Any]:
+    """A copy of `config` with NAME=VALUE scheduler overrides applied."""
+    settings = dict(config.get("scheduler", {}))
+    for override in overrides:
+        name, sep, value = override.partition("=")
+        if not sep or not value.isdigit():
+            raise ValueError(f"scheduler override must be NAME=INTEGER, not {override!r}")
+        settings[name] = int(value)
+    return config | {"scheduler": settings} if settings else config
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--base-url")
     parser.add_argument("--system")
     parser.add_argument("--output", type=Path, default=Path("bench-results.json"))
+    parser.add_argument(
+        "--scheduler",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="Override one scheduler setting of the config; saved with the results",
+    )
     args = parser.parse_args()
-    config = json.loads(args.config.read_text(encoding="utf-8"))
+    config = with_scheduler(json.loads(args.config.read_text(encoding="utf-8")), args.scheduler)
     result = asyncio.run(run(config, args.base_url, args.system))
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
 
