@@ -314,3 +314,12 @@ def test_scheduler_overrides_make_a_new_config():
     assert with_scheduler({"workload": "chat"}, []) == {"workload": "chat"}
     with pytest.raises(ValueError):
         with_scheduler(config, ["prefill_chunk"])
+
+
+def test_scheduler_settings_are_refused_for_a_server_the_script_did_not_start():
+    from bench.run_bench import run
+
+    config = {"workload": "chat", "prefix_length": 4, "vocab_size": 8, "output_tokens": 1}
+    config |= {"requests": 1, "scheduler": {"prefill_chunk": 256}}
+    with pytest.raises(ValueError, match="scheduler settings"):
+        asyncio.run(run(config, base_url="http://127.0.0.1:9", system="forkserve"))

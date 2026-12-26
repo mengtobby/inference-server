@@ -246,6 +246,11 @@ async def run(
         raise ValueError("unknown local system")
     if base_url and system is None:
         raise ValueError("--system is required with --base-url")
+    if base_url and config.get("scheduler"):
+        raise ValueError(
+            "scheduler settings reach only servers this script starts; start the server at "
+            "--base-url with those flags and leave scheduler out of the config"
+        )
     repeats = []
     with ExitStack() as stack:
         # Windows may hold a stopped server's log open for a moment, which must not fail the run.

@@ -49,6 +49,8 @@ generates `output_tokens`. The goal compares `itl_p99` between the two result fi
 A config's `scheduler` object (`max_batch_tokens`, `prefill_chunk`,
 `prefill_budget_while_decoding`) is passed to local servers as flags. To try a value without
 editing the config, add `--scheduler NAME=VALUE`; the value used is saved in the result file.
+With `--base-url` the script cannot set them, so it refuses a config that has any: start that
+server with the flags instead.
 
 `python -m bench.step_cost --output FILE` times single engine steps on the real model: a few
 decodes alone, and with prompt tokens added in slices of each size. It shows what one step of
