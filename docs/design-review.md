@@ -75,10 +75,15 @@ A parent and everything forked from it, at any depth, share one set of the names
 they forked, so a block any of them seals later on one of those paths is shared from the start,
 even after truncating and growing the same tokens again; a path no fork took is private. A fork
 keeps its paths in the set while at least two of its members (the parent and its children) are
-alive. When a sequence ends, the relatives it linked (siblings whose parent ended, or a
-grandparent and grandchild whose middle ended) become one fork holding the paths at least two of
-them hold. So a session forked again and again holds only the paths of forks still alive, at
-8 bytes a path. Sessions keep these sets through
+alive. When a sequence ends, the forks it leaves with one member end, the others go on without it,
+and one new fork links what it joined: it holds only the paths at least two of its groups hold
+(one member of each fork still alive, and the last member of each ended fork), and takes in each
+group that holds any of them. So the relatives it linked
+(siblings whose parent ended, or a grandparent and grandchild whose middle ended) still share their
+prefix. Forks link sequences without cycles, so there are always fewer forks than live sequences:
+a session forked and rewound again and again holds only the paths of forks still alive, at 8 bytes
+a path. A fork's paths stay counted while two of its members live, even after they rewind below
+them, which only delays evicting those blocks. Sessions keep these sets through
 a cache rebuilt after a failure; requests that were dropped lose theirs. Each sequence's
 list of private blocks loses a block as soon as it is shared, evicted or removed, so it is never
 larger than the cache. Branches the session left

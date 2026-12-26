@@ -486,6 +486,31 @@ def test_a_grandparent_and_grandchild_keep_sharing_when_the_middle_ends() -> Non
     manager.check_invariants()
 
 
+def test_a_lone_sibling_keeps_sharing_with_a_fork_that_outlives_their_parent() -> None:
+    manager = KVCacheManager(16, 2)
+    parent = make_computed(manager, "p", [1, 2, 3, 4])
+    manager.fork(parent, 4, 1, "g", ["c1"])
+    manager.fork(parent, 4, 2, "g", ["c2", "c3"])
+    manager.release(parent)
+    manager.forget("p")
+    assert manager.families.members() == {"c1", "c2", "c3"}
+    assert manager.families.size("c1") == 2, "c1 still shares the prefix with c2 and c3"
+    manager.check_invariants()
+
+
+def test_a_grandparent_keeps_sharing_when_the_middle_forked_several_at_once() -> None:
+    manager = KVCacheManager(16, 2)
+    base = make_computed(manager, "b", [1, 2, 3, 4])
+    middle = manager.fork(base, 4, 1, "g", ["m"])[0]
+    middle.tokens.extend([5, 6])
+    manager.fork(middle, 6, 2, "g", ["gc1", "gc2"])
+    manager.release(middle)
+    manager.forget("m")
+    assert manager.families.members() == {"b", "gc1", "gc2"}
+    assert manager.families.size("b") == 3, "(1, 2), (3, 4) with b; (5, 6) between gc1 and gc2"
+    manager.check_invariants()
+
+
 def test_fork_rejects_names_that_are_still_remembered() -> None:
     import pytest
 
