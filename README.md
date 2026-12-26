@@ -55,8 +55,10 @@ session with `GET` to see exactly what it holds.
 `generate` takes the settings of a generate call except `append`. Its first token comes from the
 step that reads the prompt, so it doesn't wait for a second request. The reply comes once the
 session exists: if the prompt fails, the call returns an error and leaves no session. A plain reply
-adds `session_id` to the generate result. A stream starts with `{"session_id", "num_tokens"}` and
-then sends the same chunks as a streamed generate call.
+adds `session_id` to the generate result; if the turn fails or the client leaves first, the session
+is deleted too, since the caller never learned its ID. A stream starts with
+`{"session_id", "num_tokens"}` and then sends the same chunks as a streamed generate call; the
+session stays even if the turn later fails.
 
 ## Checks
 

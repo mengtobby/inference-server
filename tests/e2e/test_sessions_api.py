@@ -3,8 +3,15 @@
 import json
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
+import pytest
+from fastapi.testclient import TestClient
+
+from forkserve.api.completions import EngineFailedError
+from forkserve.engine.core import Engine
 from forkserve.engine.sequence import SamplingParams
+from forkserve.sched.batch import Batch
 from tests.e2e.helpers import client_at
 
 pytest_plugins = ("tests.e2e.helpers",)
@@ -127,3 +134,34 @@ def test_a_rejected_create_and_generate_leaves_no_session(tiny_checkpoint: Path)
         assert too_long.status_code == 400
         stats = client.app.state.owner.call(lambda engine: engine.stats()).result(timeout=10)
         assert stats.sessions == 0
+
+
+def fail_second_step(client: TestClient) -> None:
+    """Let one model step run, then make the next one crash, on the engine thread."""
+
+    def arm(engine: Engine) -> None:
+        original = engine.runner.forward
+        steps = 0
+
+        def crash_later(batch: Batch) -> Any:
+            nonlocal steps
+            steps += 1
+            if steps == 1:
+                return original(batch)
+            engine.runner.forward = original  # type: ignore[method-assign]
+            raise RuntimeError("injected failure")
+
+        engine.runner.forward = crash_later  # type: ignore[method-assign]
+
+    client.app.state.owner.call(arm).result(timeout=30)  # type: ignore[attr-defined]
+
+
+def test_a_create_and_generate_that_fails_after_ready_leaves_no_session(
+    tiny_checkpoint: Path,
+) -> None:
+    with client_at(tiny_checkpoint) as client:
+        fail_second_step(client)
+        with pytest.raises(EngineFailedError):  # TestClient re-raises; users get 500
+            client.post("/v1/sessions", json={"prompt": "hello", "generate": {"max_tokens": 4}})
+        stats = client.app.state.owner.call(lambda engine: engine.stats()).result(timeout=10)
+        assert stats.sessions == 0, "the caller never learned this session's id"
